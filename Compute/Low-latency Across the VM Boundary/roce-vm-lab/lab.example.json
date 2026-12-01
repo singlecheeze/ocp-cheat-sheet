@@ -1,0 +1,14 @@
+{
+  "nodes": [
+    "worker-a.example.com",
+    "worker-b.example.com"
+  ],
+  "nad_namespace": "roce-vm-poc",
+  "nad": "roce-vf",
+  "addresses": [
+    "192.0.2.11/24",
+    "192.0.2.12/24"
+  ],
+  "public_key": "~/.ssh/roce-vm-poc.pub",
+  "image": "quay.io/containerdisks/fedora:44"
+}
