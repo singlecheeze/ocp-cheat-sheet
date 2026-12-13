@@ -2,6 +2,7 @@
 """One R9700, one internal KServe service. Python 3.9+, oc and a logged-in administrator."""
 import argparse
 import json
+import secrets
 import shlex
 import subprocess
 import sys
@@ -184,7 +185,13 @@ export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 model="/weights/$MODEL_REV"
 test "$(cat "$model/.verified")" = "$MODEL_REV" || { echo "Missing model verification"; exit 17; }
 umask 077
-"$py" -c 'import secrets;print(secrets.token_hex(32))' > /demo/key
+if [[ -v MISTRAL_API_KEY ]]; then
+  test -n "$MISTRAL_API_KEY"
+  printf '%s\n' "$MISTRAL_API_KEY" > /demo/key
+  unset MISTRAL_API_KEY
+else
+  "$py" -c 'import secrets;print(secrets.token_hex(32))' > /demo/key
+fi
 VLLM_API_KEY=$(cat /demo/key)
 test -n "$VLLM_API_KEY"
 export VLLM_API_KEY
@@ -238,10 +245,190 @@ def check(obj):
 def meta(name):
     return {"name":name,"namespace":NS,"labels":{"app":FAMILY}}
 
-def service(uid, gid, dtype, context):
+# The opt-in UI owns its data and credentials in this model's namespace.
+UI = "open-webui"
+UI_PVC = UI+"-data"
+UI_SECRET = UI+"-secrets"
+API_SECRET = "mistral-api-key"
+API_SERVICE = "mistral-api"
+UI_SC = "ocs-storagecluster-ceph-rbd"
+UI_IMAGE = "ghcr.io/open-webui/open-webui@sha256:ef11a68f38457d831e23168486858c25b9d9c4399094c9e72c0d4d8767ac09de"
+UI_URL = f"http://{API_SERVICE}.{NS}.svc.cluster.local:8080/v1"
+UI_ADMIN = "admin@mistral.example.com"
+UI_LABEL = "app.kubernetes.io/component"
+
+def secret_env(name, secret, key):
+    return dict(name=name,valueFrom=dict(secretKeyRef=dict(name=secret,key=key)))
+
+def ui_meta(name):
+    obj = meta(name)
+    obj["labels"][UI_LABEL] = UI
+    return obj
+
+def ui_get(kind, name):
+    obj = get(kind,name)
+    if obj:
+        info = check(obj)["metadata"]
+        if info["labels"].get(UI_LABEL)!=UI or info.get("deletionTimestamp"):
+            raise RuntimeError(f"Unrelated or terminating {kind}/{name}. Refusing to reuse it.")
+    return obj
+
+def ui_class(requested):
+    claim = ui_get("pvc",UI_PVC)
+    current = claim.get("spec",{}).get("storageClassName")
+    sc = requested or current or UI_SC
+    if current and sc!=current:
+        raise RuntimeError(f"{UI_PVC} already uses {current}")
+    if not get("storageclass",sc):
+        raise RuntimeError(f"Missing WebUI class {sc}. Choose a filesystem RWO class with --webui-storage-class.")
+    return sc
+
+def ensure_secret(name, keys, allow_new=True):
+    obj = ui_get("secret",name)
+    if obj:
+        if obj.get("type")!="Opaque" or any(not obj.get("data",{}).get(k) for k in keys):
+            raise RuntimeError("Incomplete Secret "+name)
+        return
+    if not allow_new:
+        raise RuntimeError("Missing Secret "+name+". Restore it before reusing an existing WebUI.")
+    values = {k:secrets.token_hex(32) for k in keys}
+    # Pass credentials over stdin, never as options or through oc apply annotations.
+    create(dict(apiVersion="v1",kind="Secret",metadata=ui_meta(name),type="Opaque",stringData=values))
+
+def webui_objects(uid,gid,sc):
+    selector = {"app":FAMILY,UI_LABEL:UI}
+    def cluster_service(name,labels):
+        return dict(apiVersion="v1",kind="Service",metadata=ui_meta(name),
+                    spec=dict(type="ClusterIP",selector=labels,
+                              ports=[dict(name="http",port=8080,targetPort=8080,protocol="TCP")]))
+    api = cluster_service(API_SERVICE,{"serving.kserve.io/inferenceservice":NAME})
+    sa = dict(apiVersion="v1",kind="ServiceAccount",metadata=ui_meta(UI),automountServiceAccountToken=False)
+    pvc = dict(apiVersion="v1",kind="PersistentVolumeClaim",metadata=ui_meta(UI_PVC),
+               spec=dict(accessModes=["ReadWriteOnce"],volumeMode="Filesystem",storageClassName=sc,
+                         resources=dict(requests=dict(storage="10Gi"))))
+    config = dict(PORT="8080",HOME="/tmp",DATA_DIR="/app/backend/data",UVICORN_WORKERS="1",
+                  WEBUI_AUTH="true",ENABLE_SIGNUP="false",DEFAULT_USER_ROLE="pending",
+                  WEBUI_ADMIN_EMAIL=UI_ADMIN,WEBUI_SESSION_COOKIE_SECURE="true",
+                  ENABLE_OPENAI_API="true",ENABLE_OLLAMA_API="false",OPENAI_API_BASE_URL=UI_URL)
+    env = [dict(name=k,value=v) for k,v in config.items()]
+    env += [secret_env(k,UI_SECRET,k) for k in ("WEBUI_SECRET_KEY","WEBUI_ADMIN_PASSWORD")]
+    env.append(secret_env("OPENAI_API_KEY",API_SECRET,"api-key"))
+    def probe(path,period,failures):
+        return dict(httpGet=dict(path=path,port="http"),periodSeconds=period,timeoutSeconds=5,
+                    failureThreshold=failures)
+    container = dict(name=UI,image=UI_IMAGE,imagePullPolicy="IfNotPresent",env=env,
+                     ports=[dict(name="http",containerPort=8080)],
+                     securityContext=dict(allowPrivilegeEscalation=False,capabilities={"drop":["ALL"]}),
+                     resources=dict(requests=dict(cpu="500m",memory="1Gi"),limits=dict(cpu="2",memory="4Gi")),
+                     volumeMounts=[dict(name="data",mountPath=config["DATA_DIR"])],
+                     startupProbe=probe("/health",10,90), readinessProbe=probe("/health/db",10,3),
+                     livenessProbe=probe("/health",30,5))
+    pod = dict(serviceAccountName=UI,automountServiceAccountToken=False,
+               nodeSelector={"kubernetes.io/arch":"amd64"},
+               securityContext=dict(runAsNonRoot=True,runAsUser=uid,fsGroup=gid,
+                                    seccompProfile={"type":"RuntimeDefault"}),
+               containers=[container],volumes=[dict(name="data",persistentVolumeClaim=dict(claimName=UI_PVC))])
+    deploy = dict(apiVersion="apps/v1",kind="Deployment",metadata=ui_meta(UI),
+                  spec=dict(replicas=1,strategy=dict(type="Recreate"),selector=dict(matchLabels=selector),
+                            template=dict(metadata=dict(labels=selector),spec=pod)))
+    route = dict(apiVersion="route.openshift.io/v1",kind="Route",metadata=ui_meta(UI),
+                 spec=dict(to=dict(kind="Service",name=UI),port=dict(targetPort="http"),
+                           tls=dict(termination="edge",insecureEdgeTerminationPolicy="Redirect")))
+    route["metadata"]["annotations"]={"haproxy.router.openshift.io/timeout":"300s"}
+    return [api,sa,pvc,deploy,cluster_service(UI,selector),route]
+
+# Probe the running WebUI container before publishing its Route. No password
+# is used for this check, so it still works after the first password change.
+UI_CHECK = r"""
+import os, json, sqlite3, urllib.request, urllib.error
+db = sqlite3.connect("file:"+os.environ["DATA_DIR"]+"/webui.db?mode=ro",uri=True)
+if not db.execute("SELECT 1 FROM user WHERE role='admin' LIMIT 1").fetchone():
+    raise SystemExit("No administrator was created. Check WebUI startup logs.")
+db.close()
+class Direct(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self,*args):
+        return None
+http=urllib.request.build_opener(urllib.request.ProxyHandler({}),Direct())
+with http.open("http://127.0.0.1:8080/api/config",timeout=20) as resp:
+    flags=json.load(resp)["features"]
+if flags.get("auth") is not True or flags.get("enable_signup") is not False:
+    raise SystemExit("Check WebUI auth and signup before publishing.")
+url=os.environ["OPENAI_API_BASE_URL"]
+try:
+    with http.open(url+"/models",timeout=15):
+        raise SystemExit("Model API accepts anonymous model discovery. Check authentication.")
+except urllib.error.HTTPError as e:
+    if e.code!=401:
+        raise
+def call(path,body=None):
+    req=urllib.request.Request(url+path,data=json.dumps(body).encode() if body else None,
+        headers={"Authorization":"Bearer "+os.environ["OPENAI_API_KEY"],"Content-Type":"application/json"})
+    with http.open(req,timeout=120) as resp:
+        return json.load(resp)
+model="mistral-nemo-instruct-2407"
+if model not in [entry["id"] for entry in call("/models")["data"]]:
+    raise SystemExit("Expected Mistral model missing")
+reply=call("/chat/completions",dict(model=model,temperature=0,max_tokens=32,
+    messages=[dict(role="user",content="What is the capital of France? Reply with the city only.")]))
+if reply.get("model")!=model or not reply["choices"][0]["message"]["content"].strip():
+    raise SystemExit("Empty chat reply or wrong model")
+print("PASS. Admin present, registration closed, model listed and chat answered from the WebUI pod.")
+"""
+
+def ensure_ui_object(obj):
+    kind = obj["kind"].lower()
+    name = obj["metadata"]["name"]
+    live = ui_get(kind,name)
+    if not live:
+        create(obj)
+        return
+    # Compare the fields supplied here, allowing additional API defaults.
+    def matches(want,actual):
+        if isinstance(want,dict):
+            return isinstance(actual,dict) and all(matches(v,actual.get(k)) for k,v in want.items())
+        if isinstance(want,list):
+            return isinstance(actual,list) and len(want)==len(actual) and all(map(matches,want,actual))
+        return want==actual
+    if not matches(obj,live):
+        raise RuntimeError(f"Existing {kind}/{name} differs from the requested configuration. Inspect it first.")
+
+def install_webui(args):
+    svc = get(ISVC,NAME)
+    _,_,c,_ = verify_spec(svc,get("pvc",CLAIM))
+    if secret_env("MISTRAL_API_KEY",API_SECRET,"api-key") not in c["env"]:
+        raise RuntimeError("Predictor was created without --open-webui. See runbook step 10.")
+    if not ready(svc):
+        raise RuntimeError("Wait for KServe Ready, then retry the webui command.")
+    uid,gid = project_ids()
+    sc = ui_class(args.webui_storage_class)
+    ensure_secret(API_SECRET,["api-key"],allow_new=False)
+    ensure_secret(UI_SECRET,["WEBUI_SECRET_KEY","WEBUI_ADMIN_PASSWORD"],
+                  allow_new=not ui_get("pvc",UI_PVC) and not ui_get("deployment",UI))
+    api,sa,pvc,deployment,service_obj,route = webui_objects(uid,gid,sc)
+    for obj in (api,sa,pvc,deployment):
+        ensure_ui_object(obj)
+    print("Waiting for the dedicated Open WebUI. Retry with the webui command after any failure.",flush=True)
+    print(oc("rollout","status","deployment/"+UI,"--timeout=25m",timeout=1560))
+    print(oc("exec","-i","deployment/"+UI,"-c",UI,"--","python3","-",data=UI_CHECK,timeout=210))
+    ensure_ui_object(service_obj)
+    ensure_ui_object(route)
+    for _ in range(60):
+        info = ui_get("route",UI)
+        for ingress in info.get("status",{}).get("ingress",[]):
+            if any(c["type"]=="Admitted" and c["status"]=="True" for c in ingress.get("conditions",[])):
+                print("Open WebUI: https://"+ingress["host"])
+                print("Initial administrator:",UI_ADMIN,"(see step 10 for password retrieval)")
+                return
+        time.sleep(2)
+    raise RuntimeError("Route admission is pending. Inspect oc describe route open-webui in "+NS)
+
+
+def service(uid, gid, dtype, context, open_webui=False):
     predictor = podspec(uid, gid, True)
     c = predictor["containers"][0]
     c["env"] += [dict(name="MODEL_DTYPE",value=dtype),dict(name="MODEL_CONTEXT",value=str(context))]
+    if open_webui:
+        c["env"].append(secret_env("MISTRAL_API_KEY",API_SECRET,"api-key"))
     c.update(ports=[dict(containerPort=8080,protocol="TCP")],
              readinessProbe=dict(httpGet=dict(path="/health",port=8080),periodSeconds=10,timeoutSeconds=5))
     predictor.update(minReplicas=1,maxReplicas=1)
@@ -348,7 +535,9 @@ def prepare(args):
     uid,gid = project_ids()
     if get(ISVC,NAME):
         raise RuntimeError("Service exists. Use ask or status.")
-    create(service(uid,gid,args.dtype,args.context), True)
+    if args.open_webui:
+        print("WebUI storage class",ui_class(args.webui_storage_class))
+    create(service(uid,gid,args.dtype,args.context,args.open_webui), True)
     if not old:
         create(dict(apiVersion="v1",kind="PersistentVolumeClaim",metadata=meta(CLAIM),
                     spec=dict(accessModes=["ReadWriteMany"],volumeMode="Filesystem",storageClassName=sc,
@@ -415,12 +604,20 @@ def serve(args):
     if get(ISVC,NAME):
         raise RuntimeError("Service already exists. Use status or ask.")
     verified(get("pod",STAGE),check(get("pvc",CLAIM))["metadata"]["uid"])
-    obj = service(uid,gid,args.dtype,args.context)
+    if args.open_webui:
+        ui_class(args.webui_storage_class)
+        ensure_secret(API_SECRET,["api-key"],allow_new=not ui_get("pvc",UI_PVC)
+                      and not ui_get("deployment",UI))
+    elif ui_get("deployment",UI):
+        raise RuntimeError("Dedicated WebUI exists. Use serve --open-webui to keep its API key.")
+    obj = service(uid,gid,args.dtype,args.context,args.open_webui)
     create(obj,True)
     create(obj)
     print("Waiting for readiness. Run status in another terminal.",flush=True)
     oc("wait","--for=condition=Ready","--timeout=25m",ISVC+"/"+NAME,timeout=1560)
     ask(QUESTION)
+    if args.open_webui:
+        install_webui(args)
 
 # The upper bound is the lab's measured BF16 single-sequence capacity.
 # Actual capacity is reprofiled on each startup and can change.
@@ -576,10 +773,13 @@ def resize(args):
 def main():
     global ctx
     parser = argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
-    parser.add_argument("command",choices=["stage","serve","deploy","resize","status","ask","stop"])
+    parser.add_argument("command",choices=["stage","serve","deploy","resize","status","ask","stop","webui"])
     parser.add_argument("question",nargs="?",default=QUESTION)
     parser.add_argument("--server",default=SERVER,help="Expected URL of already logged-in cluster")
     parser.add_argument("--storage-class",help="RWX filesystem, default is the sole CephFS class")
+    parser.add_argument("--open-webui",action="store_true",
+                        help="With deploy or serve, also create a dedicated Open WebUI and HTTPS Route")
+    parser.add_argument("--webui-storage-class",help=f"RWO filesystem class for WebUI data (default {UI_SC})")
     parser.add_argument("--allow-image-pull",action="store_true",help="IfNotPresent on downloader only")
     parser.add_argument("--dtype",choices=["bfloat16","float16"])
     parser.add_argument(
@@ -589,6 +789,13 @@ def main():
     )
     parser.add_argument("--dry-run",action="store_true",help="Validate resize against the server without changing it")
     args = parser.parse_args()
+    if args.open_webui and args.command not in ("deploy","serve"):
+        parser.error("--open-webui applies to deploy or serve only")
+    if args.webui_storage_class and not (args.open_webui or args.command=="webui"):
+        parser.error("--webui-storage-class requires --open-webui or the webui command")
+    if args.command=="webui" and (args.question!=QUESTION or args.context is not None or
+            args.allow_image_pull or args.dtype or args.storage_class):
+        parser.error("webui retries only the UI step. Use --server and optionally --webui-storage-class.")
     if args.command=="resize":
         if args.question!=QUESTION:
             parser.error("Use resize --context NUMBER")
@@ -610,6 +817,9 @@ def main():
     if args.command=="resize":
         resize(args)
         return
+    if args.command=="webui":
+        install_webui(args)
+        return
     if args.command in ("deploy","stage"):
         prepare(args)
     if args.command in ("deploy","serve"):
@@ -627,7 +837,7 @@ def main():
         if svc:
             check(svc)
             print(oc("delete",ISVC,NAME,"--timeout=120s"))
-        print("Weights and staging record retained.")
+        print("Weights and staging record retained. Any dedicated WebUI remains deployed.")
 if __name__=="__main__":
     try:
         main()
