@@ -1,0 +1,35 @@
+# Use the project UID substitution in the runbook. OpenShift SCC may also assign a non-root UID.
+# This pod holds the single GPU during testing. It uses no host mounts or ECC queries.
+apiVersion: v1
+kind: Pod
+metadata:
+  generateName: r9700-warm-
+  namespace: ai-test
+  labels:
+    app: r9700-warm-test
+spec:
+  restartPolicy: Never
+  activeDeadlineSeconds: 2400
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: rocm
+      image: docker.io/rocm/vllm:rocm7.14.1_rdna_ubuntu24.04_py3.14_pytorch_2.11_vllm_0.23.0
+      imagePullPolicy: Never
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+      resources:
+        requests:
+          cpu: "2"
+          memory: 4Gi
+          amd.com/gpu: "1"
+        limits:
+          cpu: "4"
+          memory: 8Gi
+          amd.com/gpu: "1"
+      command: ["/bin/bash", "-ec", "id && test -r /opt/python/lib/python3.14/site-packages/torch/__init__.py && echo RDNA-image-present"]

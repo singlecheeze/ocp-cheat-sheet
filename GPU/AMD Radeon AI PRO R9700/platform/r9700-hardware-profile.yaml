@@ -1,0 +1,36 @@
+# Shared OpenShift AI profile using the existing AMD device plugin.
+# The GPU request alone selects eligible nodes. Memory is host RAM.
+apiVersion: infrastructure.opendatahub.io/v1
+kind: HardwareProfile
+metadata:
+  name: amd-radeon-r9700
+  namespace: redhat-ods-applications
+  annotations:
+    opendatahub.io/display-name: "AMD Radeon AI PRO R9700"
+    opendatahub.io/description: "One AMD GPU. Use a ROCm image with gfx1201 support. The R9700 has about 29.86 GiB of usable VRAM with GECC enabled."
+    opendatahub.io/disabled: "false"
+spec:
+  identifiers:
+    - displayName: CPU
+      identifier: cpu
+      resourceType: CPU
+      minCount: 2
+      defaultCount: 8
+      maxCount: 32
+    - displayName: Memory
+      identifier: memory
+      resourceType: Memory
+      minCount: 8Gi
+      defaultCount: 32Gi
+      maxCount: 128Gi
+    - displayName: AMD Radeon AI PRO R9700
+      identifier: amd.com/gpu
+      resourceType: Accelerator
+      minCount: 1
+      defaultCount: 1
+      maxCount: 1
+  scheduling:
+    type: Node
+    node:
+      nodeSelector: {}
+      tolerations: []

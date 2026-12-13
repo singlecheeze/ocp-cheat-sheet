@@ -1,0 +1,26 @@
+# Fresh installation only. Check the current catalog head before creating.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: openshift-amd-gpu
+---
+apiVersion: operators.coreos.com/v1
+kind: OperatorGroup
+metadata:
+  name: amd-gpu-operator-group
+  namespace: openshift-amd-gpu
+spec:
+  targetNamespaces:
+    - openshift-amd-gpu
+---
+apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+metadata:
+  name: amd-gpu-operator
+  namespace: openshift-amd-gpu
+spec:
+  name: amd-gpu-operator
+  channel: alpha
+  source: certified-operators
+  sourceNamespace: openshift-marketplace
+  installPlanApproval: Automatic

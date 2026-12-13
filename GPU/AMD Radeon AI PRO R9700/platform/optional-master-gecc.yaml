@@ -1,0 +1,10 @@
+# Compact cluster only. This changes every master pool member and causes reboots.
+apiVersion: machineconfiguration.openshift.io/v1
+kind: MachineConfig
+metadata:
+  name: 99-master-r9700-ras
+  labels:
+    machineconfiguration.openshift.io/role: master
+spec:
+  kernelArguments:
+    - amdgpu.ras_enable=1

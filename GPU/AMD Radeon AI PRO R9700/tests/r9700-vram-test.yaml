@@ -1,0 +1,122 @@
+# Use the project UID substitution in the runbook. OpenShift SCC may also assign a non-root UID.
+# This pod holds the single GPU during testing. It uses no host mounts or ECC queries.
+apiVersion: v1
+kind: Pod
+metadata:
+  generateName: r9700-vram-
+  namespace: ai-test
+  labels:
+    app: r9700-vram-test
+spec:
+  restartPolicy: Never
+  activeDeadlineSeconds: 900
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: rocm
+      image: docker.io/rocm/dev-ubuntu-24.04:7.14.1-full
+      imagePullPolicy: Never
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+      resources:
+        requests:
+          cpu: "2"
+          memory: 4Gi
+          amd.com/gpu: "1"
+        limits:
+          cpu: "4"
+          memory: 8Gi
+          amd.com/gpu: "1"
+      env:
+        - name: HOME
+          value: /tmp
+      command:
+        - /bin/bash
+        - -c
+        - |
+          set -eo pipefail
+          cd /tmp
+          export PATH=/opt/rocm/bin:$PATH
+          export LD_LIBRARY_PATH=/opt/rocm/lib:/opt/rocm/core/lib:/opt/rocm/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+          cat > vram.cpp <<'CPP'
+          #include <hip/hip_runtime.h>
+          #include <cstdio>
+          #include <cstring>
+          #include <vector>
+          using Word = unsigned long long;
+          static_assert(sizeof(Word) == 8, "Expected a 64-bit word");
+          constexpr size_t GiB = 1ULL << 30;
+          constexpr size_t blocks = 24;
+          constexpr size_t words = GiB / sizeof(Word);
+          constexpr size_t chunk = words / 32;
+          #define CHECK(call) do { auto status = (call); if (status != hipSuccess) { \
+            fprintf(stderr, "HIP ERROR at %s -- %s\n", #call, hipGetErrorString(status)); \
+            return 2; } } while (0)
+
+          __host__ __device__ Word pattern(Word index, int pass) {
+            if (pass == 0) return 0;
+            if (pass == 1) return ~Word(0);
+            Word v = (index + 1) * 0x9e3779b97f4a7c15ULL;
+            return pass == 2 ? v : ~v;
+          }
+
+          __global__ void fill_block(Word *dest, Word base, int pass) {
+            size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (i < words) dest[i] = pattern(base + i, pass);
+          }
+
+          int main() {
+            setbuf(stdout, nullptr);
+            hipDeviceProp_t p{};
+            CHECK(hipGetDeviceProperties(&p, 0));
+            printf("%s (%s) %.2f GiB total\n", p.name, p.gcnArchName, double(p.totalGlobalMem)/GiB);
+            if (strncmp(p.gcnArchName, "gfx1201", 7) != 0 || !strstr(p.name, "R9700")) {
+              fprintf(stderr, "Unexpected GPU. Stopping before memory test.\n");
+              return 3;
+            }
+            size_t available, total;
+            CHECK(hipMemGetInfo(&available, &total));
+            printf("%.2f GiB free before allocation\n", double(available)/GiB);
+            if (available < (blocks+1)*GiB) {
+              fprintf(stderr, "Need at least 25 GiB free to test 24 GiB.\n");
+              return 4;
+            }
+            Word *gpu[blocks]{};
+            std::vector<Word> buffer(chunk);
+            for (size_t b=0; b<blocks; ++b) CHECK(hipMalloc(&gpu[b], GiB));
+            const char *names[] = {"zeros", "ones", "address pattern", "inverted address pattern"};
+            for (int pass=0; pass<4; ++pass) {
+              printf("Pass %d/4, %s\n", pass+1, names[pass]);
+              for (size_t b=0; b<blocks; ++b) {
+                fill_block<<<words/256,256>>>(gpu[b], b*words, pass);
+                CHECK(hipGetLastError());
+              }
+              CHECK(hipDeviceSynchronize());
+              for (size_t b=0; b<blocks; ++b) {
+                for (size_t off=0; off<words; off+=chunk) {
+                  CHECK(hipMemcpy(buffer.data(), gpu[b]+off, chunk*sizeof(Word), hipMemcpyDeviceToHost));
+                  for (size_t i=0; i<chunk; ++i) {
+                    Word index = b*words + off + i;
+                    Word expected = pattern(index, pass);
+                    if (buffer[i] != expected) {
+                      fprintf(stderr, "FAIL pass %d word %llu expected %016llx got %016llx\n",
+                              pass+1, index, expected, buffer[i]);
+                      return 1;
+                    }
+                  }
+                }
+              }
+              puts("Verified 24 GiB");
+            }
+            for (auto ptr : gpu) CHECK(hipFree(ptr));
+            puts("PASS: 24 GiB, 4 patterns, 0 mismatches");
+            return 0;
+          }
+          CPP
+          hipcc --offload-arch=gfx1201 -O2 vram.cpp -o vram
+          exec ./vram

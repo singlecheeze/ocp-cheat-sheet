@@ -1,0 +1,86 @@
+# Use the project UID substitution in the runbook. OpenShift SCC may also assign a non-root UID.
+# This pod holds the single GPU during testing. It uses no host mounts or ECC queries.
+apiVersion: v1
+kind: Pod
+metadata:
+  generateName: r9700-hip-
+  namespace: ai-test
+  labels:
+    app: r9700-hip-test
+spec:
+  restartPolicy: Never
+  activeDeadlineSeconds: 2400
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: rocm
+      image: docker.io/rocm/dev-ubuntu-24.04:7.14.1-full
+      imagePullPolicy: Never
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
+      resources:
+        requests:
+          cpu: "2"
+          memory: 4Gi
+          amd.com/gpu: "1"
+        limits:
+          cpu: "4"
+          memory: 8Gi
+          amd.com/gpu: "1"
+      env:
+        - name: HOME
+          value: /tmp
+      command:
+        - /bin/bash
+        - -c
+        - |
+          set -eo pipefail
+          cd /tmp
+          export PATH=/opt/rocm/bin:$PATH
+          export LD_LIBRARY_PATH=/opt/rocm/lib:/opt/rocm/core/lib:/opt/rocm/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+          id
+          ls -l /dev/kfd /dev/dri/
+          rocminfo | grep -Ei 'Marketing Name:|Name:.*gfx'
+          cat > test.cpp <<'CPP'
+          #include <hip/hip_runtime.h>
+          #include <cstdio>
+          #include <vector>
+          #define CHECK(call) do { auto e = (call); if (e != hipSuccess) { \
+            fprintf(stderr, "HIP ERROR at %s, %s\n", #call, hipGetErrorString(e)); \
+            return 2; } } while (0)
+          __global__ void calculate(unsigned int *data) {
+            unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+            data[i] = i * 3u + 7u;
+          }
+          int main() {
+            hipDeviceProp_t p;
+            CHECK(hipGetDeviceProperties(&p, 0));
+            printf("GPU %s (%s) %.2f GiB\n", p.name, p.gcnArchName, p.totalGlobalMem/1073741824.0);
+            const unsigned int N = 16 * 1024 * 1024;
+            const size_t bytes = N * sizeof(unsigned int);
+            unsigned int *gpu;
+            std::vector<unsigned int> cpu(N);
+            CHECK(hipMalloc(&gpu, bytes));
+            calculate<<<N / 256, 256>>>(gpu);
+            CHECK(hipGetLastError());
+            CHECK(hipDeviceSynchronize());
+            CHECK(hipMemcpy(cpu.data(), gpu, bytes, hipMemcpyDeviceToHost));
+            for (unsigned int i=0; i<N; i++) {
+              if (cpu[i] != i*3u+7u) {
+                printf("FAIL at %u\n",i);
+                return 1;
+              }
+            }
+            CHECK(hipFree(gpu));
+            printf("PASS: All %u GPU calculations verified\n",N);
+            return 0;
+          }
+          CPP
+          hipcc --offload-arch=gfx1201 -O2 test.cpp -o test
+          ldd ./test
+          exec ./test
