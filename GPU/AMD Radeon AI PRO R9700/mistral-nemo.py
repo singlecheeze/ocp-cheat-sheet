@@ -252,7 +252,8 @@ UI_SECRET = UI+"-secrets"
 API_SECRET = "mistral-api-key"
 API_SERVICE = "mistral-api"
 UI_SC = "ocs-storagecluster-ceph-rbd"
-UI_IMAGE = "ghcr.io/open-webui/open-webui@sha256:ef11a68f38457d831e23168486858c25b9d9c4399094c9e72c0d4d8767ac09de"
+UI_IMAGE = "ghcr.io/open-webui/open-webui:v0.14.0"
+OLD_UI_IMAGE = "ghcr.io/open-webui/open-webui@sha256:ef11a68f38457d831e23168486858c25b9d9c4399094c9e72c0d4d8767ac09de"
 UI_URL = f"http://{API_SERVICE}.{NS}.svc.cluster.local:8080/v1"
 UI_ADMIN = "admin@mistral.example.com"
 UI_LABEL = "app.kubernetes.io/component"
@@ -350,7 +351,12 @@ class Direct(urllib.request.HTTPRedirectHandler):
         return None
 http=urllib.request.build_opener(urllib.request.ProxyHandler({}),Direct())
 with http.open("http://127.0.0.1:8080/api/config",timeout=20) as resp:
-    flags=json.load(resp)["features"]
+    cfg=json.load(resp)
+    flags=cfg["features"]
+version=cfg.get("version","")
+print("WebUI version",version)
+if version.lstrip("v")!="0.14.0":
+    raise SystemExit("Unexpected WebUI version. Check the running image.")
 if flags.get("auth") is not True or flags.get("enable_signup") is not False:
     raise SystemExit("Check WebUI auth and signup before publishing.")
 url=os.environ["OPENAI_API_BASE_URL"]
@@ -423,11 +429,223 @@ def install_webui(args):
     raise RuntimeError("Route admission is pending. Inspect oc describe route open-webui in "+NS)
 
 
+# Reuse the pinned HF template with vLLM's nine-character history convention.
+# Only the per-pod RAM disk changes. The model PVC remains read-only.
+TOOL_TEMPLATE = r"""
+"$py" - "$model/tokenizer_config.json" <<'TOOLJINJA'
+import json, pathlib, sys
+template = json.loads(pathlib.Path(sys.argv[1]).read_text())["chat_template"]
+if "[TOOL_CALLS]" not in template or "[AVAILABLE_TOOLS]" not in template:
+    raise SystemExit("Model lacks the expected Mistral tool template")
+for ref in ("tool_call.id","message.tool_call_id"):
+    check = ref+"|length != 9"
+    emit = " + "+ref+" + "
+    if template.count(check)!=1 or template.count(emit)!=1:
+        raise SystemExit("Unexpected pinned template. Inspect tool ID handling before serving.")
+    template = template.replace(check,ref+"|length < 9").replace(emit," + "+ref+"[-9:] + ")
+pathlib.Path("/demo/nemo-tools.jinja").write_text(template)
+TOOLJINJA
+"""
+TOOL_FLAGS = "--enable-auto-tool-choice --tool-call-parser mistral --chat-template /demo/nemo-tools.jinja"
+def with_tools(cmd):
+    start = 'exec "$py" -m vllm.entrypoints.openai.api_server'
+    end = "--enforce-eager --attention-backend TRITON_ATTN"
+    if cmd.count(start)!=1 or cmd.count(end)!=1 or any(x in cmd for x in
+            ("--tool-call-parser","--enable-auto-tool-choice","--chat-template")):
+        raise RuntimeError("Unexpected vLLM startup command. No patch.")
+    return cmd.replace(start,TOOL_TEMPLATE+start).replace(end,TOOL_FLAGS+" "+end)
+
+TOOL_TEST = r"""
+import json, urllib.request, urllib.error
+from pathlib import Path
+model = "mistral-nemo-instruct-2407"
+tools = [{"type":"function","function":{"name":"lookup_code",
+    "description":"Look up the current opaque test code for a city.",
+    "parameters":{"type":"object","properties":{"city":{"type":"string","enum":["Paris"]}},
+                  "required":["city"]}}}]
+messages = [{"role":"user","content":"Call lookup_code once for Paris. After the tool returns, answer with its code only."}]
+def turn():
+    req=urllib.request.Request("http://127.0.0.1:8080/v1/chat/completions",
+        headers={"Authorization":"Bearer "+Path("/demo/key").read_text().strip(),"Content-Type":"application/json"},
+        data=json.dumps(dict(model=model,tools=tools,tool_choice="auto",messages=messages,
+                             stream=False,temperature=0,max_tokens=192)).encode())
+    try:
+        with urllib.request.urlopen(req,timeout=120) as res:
+            return json.load(res)["choices"][0]["message"]
+    except urllib.error.HTTPError as err:
+        raise SystemExit(f"HTTP {err.code}: "+err.read(600).decode(errors="replace"))
+msg=turn()
+calls=msg.get("tool_calls") or []
+if len(calls)!=1 or not calls[0].get("id") or calls[0]["function"]["name"]!="lookup_code":
+    raise SystemExit("Request accepted, but no single lookup_code call returned. Check the model output and parser.")
+call=calls[0]
+if json.loads(call["function"]["arguments"]).get("city")!="Paris":
+    raise SystemExit("Unexpected tool arguments.")
+print("PASS. Received a structured call for Paris.")
+# Exercise a long OpenAI-style ID on history replay. No external tool runs.
+replay_id="call_test_"+call["id"]
+messages += [{"role":"assistant","content":msg.get("content") or "",
+              "tool_calls":[{"type":"function","id":replay_id,"function":call["function"]}]},
+             {"role":"tool","tool_call_id":replay_id,"content":json.dumps({"code":"LYNX817"})}]
+answer=turn()
+if answer.get("tool_calls") or "LYNX817" not in (answer.get("content") or ""):
+    raise SystemExit("History accepted but the model did not return the simulated result.")
+print("PASS. Model read the simulated result and returned LYNX817.")
+"""
+
+def test_tools():
+    pods = live_pods()
+    if len(pods)!=1 or not ready(pods[0]):
+        raise RuntimeError("Expected one Ready predictor.")
+    print(oc("exec","-i",pods[0]["metadata"]["name"],"-c","kserve-container","--",
+             "/bin/bash","-ec",'exec "$(cat /demo/python)" -',data=TOOL_TEST,timeout=280))
+
+def tool_mode(args):
+    svc,claim=get(ISVC,NAME),get("pvc",CLAIM)
+    i,_,c,limit=verify_spec(svc,claim)
+    if args.command=="test-tools":
+        test_tools()
+        return
+    enable=args.command=="enable-tools"
+    if c["command"][:2]!=["/bin/bash","-c"] or len(c["command"])!=3:
+        raise RuntimeError("Unrecognized predictor command.")
+    current=c["command"][2]
+    if not current.endswith(SERVE) and not current.endswith(with_tools(SERVE)):
+        raise RuntimeError("The serving script differs from this launcher's supported versions. No patch.")
+    base=current[:-len(SERVE)] if current.endswith(SERVE) else current[:-len(with_tools(SERVE))]
+    desired=base+(with_tools(SERVE) if enable else SERVE)
+    print("Model context",limit,"tokens. Reusing the cached image and read-only model PVC.")
+    if current==desired:
+        print("Tool mode already set. No patch.")
+        if enable and not args.dry_run:
+            test_tools()
+        return
+    if enable:
+        pods=live_pods()
+        if len(pods)!=1 or not ready(pods[0]):
+            raise RuntimeError("Wait for one Ready predictor before enabling tools.")
+        # Validate the bundled transformation against the mounted tokenizer in memory.
+        probe=TOOL_TEMPLATE.split("'TOOLJINJA'\n",1)[1].split("\nTOOLJINJA")[0]
+        probe=probe.replace('pathlib.Path("/demo/nemo-tools.jinja").write_text(template)',
+                            'from jinja2 import Environment\nEnvironment().parse(template)\nprint("Tool template parsed.")')
+        print(oc("exec","-i",pods[0]["metadata"]["name"],"-c","kserve-container","--",
+                 "/bin/bash","-ec",'exec "$(cat /demo/python)" - "/weights/$MODEL_REV/tokenizer_config.json"',data=probe))
+    ops=[
+        dict(op="test",path="/metadata/uid",value=svc["metadata"]["uid"]),
+        dict(op="test",path="/metadata/generation",value=svc["metadata"]["generation"]),
+        dict(op="test",path=f"/spec/predictor/containers/{i}/name",value="kserve-container"),
+        dict(op="add",path="/spec/predictor/deploymentStrategy",value={"type":"Recreate"}),
+        dict(op="replace",path=f"/spec/predictor/containers/{i}/command/2",value=desired)]
+    for preview in (True,False):
+        updated=json.loads(oc("patch",ISVC,NAME,"--type=json","--patch-file=/dev/stdin",
+                              "-o","json",*(["--dry-run=server"] if preview else []),data=json.dumps(ops)))
+        _,_,new,goal=verify_spec(updated,claim)
+        if (new["command"][2]!=desired or goal!=limit or
+                updated["spec"]["predictor"]["deploymentStrategy"]["type"]!="Recreate"):
+            raise RuntimeError("Admission changed the predictor. Inspect the InferenceService.")
+        if preview:
+            print("Server preview passed. One predictor restart required.")
+            if args.dry_run:
+                return
+    print("Waiting for the new predictor. To revert, use", "disable-tools" if enable else "enable-tools",flush=True)
+    verify_running(limit,svc["metadata"]["uid"],claim["metadata"]["uid"],desired)
+    if enable:
+        test_tools()
+
+
+def upgrade_ui(args):
+    # Quiesce the single SQLite writer and snapshot its PVC before schema migration.
+    dep=ui_get("deployment",UI)
+    pvc=ui_get("pvc",UI_PVC)
+    if not dep or not pvc or pvc.get("status",{}).get("phase")!="Bound":
+        raise RuntimeError("Expected the dedicated deployment and Bound UI claim.")
+    spec=dep["spec"]
+    pod=spec["template"]["spec"]
+    containers=pod["containers"]
+    if (spec.get("replicas")!=1 or spec["strategy"]["type"]!="Recreate"
+        or len(containers)!=1 or containers[0]["name"]!=UI
+        or not any(v.get("persistentVolumeClaim",{}).get("claimName")==UI_PVC
+                   and v["name"]=="data" for v in pod["volumes"])):
+        raise RuntimeError("Expected the original one-replica UI, Recreate and open-webui-data.")
+    old=containers[0]["image"]
+    print("Open WebUI:",old,"->",UI_IMAGE)
+    if old==UI_IMAGE:
+        print("Already using the requested image. No patch.")
+        if not args.dry_run:
+            install_webui(args)
+        return
+    if old!=OLD_UI_IMAGE:
+        raise RuntimeError("Unknown starting image. Refusing to overwrite a custom or newer release.")
+    pv=get("pv",pvc["spec"]["volumeName"])
+    driver=pv.get("spec",{}).get("csi",{}).get("driver")
+    classes=[x["metadata"]["name"] for x in listing("volumesnapshotclasses.snapshot.storage.k8s.io")
+             if driver and x.get("driver")==driver]
+    sc=args.snapshot_class or (classes[0] if len(classes)==1 else None)
+    if not sc or sc not in classes:
+        raise RuntimeError(f"Specify --snapshot-class NAME matching {driver}. Choices: {classes}")
+    snap=UI+"-before-0140-"+secrets.token_hex(4)
+    obj=dict(apiVersion="snapshot.storage.k8s.io/v1",kind="VolumeSnapshot",metadata=ui_meta(snap),
+             spec=dict(volumeSnapshotClassName=sc,source=dict(persistentVolumeClaimName=UI_PVC)))
+    print("Snapshot class:",sc,"for",UI_PVC)
+    create(obj,True)
+    def change(replicas,new,preview=False):
+        latest=ui_get("deployment",UI)
+        if latest["metadata"]["uid"]!=dep["metadata"]["uid"]:
+            raise RuntimeError("WebUI deployment changed identity.")
+        ops=[dict(op="test",path="/metadata/uid",value=dep["metadata"]["uid"]),
+             dict(op="test",path="/metadata/generation",value=latest["metadata"]["generation"]),
+             dict(op="test",path="/spec/replicas",value=1 if preview or replicas==0 else 0),
+             dict(op="test",path="/spec/template/spec/containers/0/image",value=old),
+             dict(op="replace",path="/spec/replicas",value=replicas)]
+        if new:
+            ops.append(dict(op="replace",path="/spec/template/spec/containers/0/image",value=UI_IMAGE))
+        print(oc("patch","deployment",UI,"--type=json","-p",json.dumps(ops),
+                 *(["--dry-run=server"] if preview else [])))
+    change(1,True,True)
+    print("Server preview passed. Only WebUI will stop during the snapshot and update.")
+    if args.dry_run:
+        return
+    change(0,False)
+    try:
+        for _ in range(120):
+            if not any(v.get("persistentVolumeClaim",{}).get("claimName")==UI_PVC
+                       for p in listing("pods") for v in p["spec"].get("volumes",[])):
+                break
+            time.sleep(2)
+        else:
+            raise RuntimeError("WebUI data still mounted by a pod.")
+        create(obj)
+        print("Retain snapshot",snap,"for recovery.",flush=True)
+        for _ in range(180):
+            status=get("volumesnapshot.snapshot.storage.k8s.io",snap).get("status",{})
+            if status.get("readyToUse") is True and status.get("boundVolumeSnapshotContentName"):
+                break
+            if status.get("error"):
+                raise RuntimeError("Snapshot error: "+str(status["error"]))
+            time.sleep(5)
+        else:
+            raise RuntimeError("Snapshot timed out.")
+        if ui_get("pvc",UI_PVC)["metadata"]["uid"]!=pvc["metadata"]["uid"]:
+            raise RuntimeError("UI claim was replaced. Check the deployment.")
+        print("Snapshot Ready. Starting WebUI v0.14.0.",flush=True)
+        change(1,True)
+    except (Exception,KeyboardInterrupt):
+        # Only resume an unchanged, scaled-down old image. Never downgrade a migrated DB.
+        live=ui_get("deployment",UI)
+        if (live and live["spec"]["replicas"]==0 and
+                ui_get("pvc",UI_PVC)["metadata"]["uid"]==pvc["metadata"]["uid"]):
+            change(1,False)
+        raise
+    print(oc("rollout","status","deployment/"+UI,"--timeout=25m",timeout=1560))
+    print(oc("exec","-i","deployment/"+UI,"-c",UI,"--","python3","-",data=UI_CHECK,timeout=210))
+
+
 def service(uid, gid, dtype, context, open_webui=False):
     predictor = podspec(uid, gid, True)
     c = predictor["containers"][0]
     c["env"] += [dict(name="MODEL_DTYPE",value=dtype),dict(name="MODEL_CONTEXT",value=str(context))]
     if open_webui:
+        c["command"][2]=with_tools(c["command"][2])
         c["env"].append(secret_env("MISTRAL_API_KEY",API_SECRET,"api-key"))
     c.update(ports=[dict(containerPort=8080,protocol="TCP")],
              readinessProbe=dict(httpGet=dict(path="/health",port=8080),periodSeconds=10,timeoutSeconds=5))
@@ -681,7 +899,7 @@ def live_pods():
     return [p for p in predictors() if not p["metadata"].get("deletionTimestamp")
             and p.get("status",{}).get("phase") not in ("Succeeded","Failed")]
 
-def verify_running(wanted, svc_uid, pvc_uid):
+def verify_running(wanted, svc_uid, pvc_uid, expected_command=None):
     """A Ready condition can still describe the old revision during a rollout."""
     previous = None
     for _ in range(300):
@@ -694,9 +912,9 @@ def verify_running(wanted, svc_uid, pvc_uid):
         targets = []
         for p in pods:
             name = p["metadata"]["name"]
-            limit = context_slot(p["spec"])[3]
+            _,_,container,limit = context_slot(p["spec"])
             state.append(f"{name} limit={limit} {wait_reason(p) or p['status'].get('phase','Pending')}")
-            if limit==wanted:
+            if limit==wanted and (expected_command is None or container["command"][2]==expected_command):
                 if wait_reason(p) in ("ErrImageNeverPull","ImagePullBackOff","CreateContainerConfigError"):
                     raise RuntimeError("Predictor blocked: "+wait_reason(p)+". Check status and the node image cache.")
                 if ready(p):
@@ -773,7 +991,10 @@ def resize(args):
 def main():
     global ctx
     parser = argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
-    parser.add_argument("command",choices=["stage","serve","deploy","resize","status","ask","stop","webui"])
+    changes=("enable-tools","disable-tools","upgrade-webui")
+    parser.add_argument("command",choices=["stage","serve","deploy","resize","status","ask","stop","webui",
+                                            "test-tools",*changes])
+    parser.add_argument("--snapshot-class",help="VolumeSnapshotClass for upgrade-webui with multiple CSI choices")
     parser.add_argument("question",nargs="?",default=QUESTION)
     parser.add_argument("--server",default=SERVER,help="Expected URL of already logged-in cluster")
     parser.add_argument("--storage-class",help="RWX filesystem, default is the sole CephFS class")
@@ -787,8 +1008,13 @@ def main():
         help=f"Total input and output tokens, 2048..{LAB_CAP}. "
              f"Default {DEFAULT_CONTEXT} for deploy and serve. Required for resize.",
     )
-    parser.add_argument("--dry-run",action="store_true",help="Validate resize against the server without changing it")
+    parser.add_argument("--dry-run",action="store_true",help="Server preview for resize, enable-tools, disable-tools or upgrade-webui")
     args = parser.parse_args()
+    if args.snapshot_class and args.command!="upgrade-webui":
+        parser.error("--snapshot-class applies only to upgrade-webui")
+    if args.command in (*changes,"test-tools") and (args.question!=QUESTION or args.context is not None
+            or args.allow_image_pull or args.dtype or args.storage_class):
+        parser.error("This command preserves model settings and storage.")
     if args.open_webui and args.command not in ("deploy","serve"):
         parser.error("--open-webui applies to deploy or serve only")
     if args.webui_storage_class and not (args.open_webui or args.command=="webui"):
@@ -803,8 +1029,8 @@ def main():
             parser.error(f"resize requires an explicit --context, e.g. resize --context {DEFAULT_CONTEXT}")
         if args.storage_class or args.allow_image_pull or args.dtype is not None:
             parser.error("resize preserves the existing storage, dtype and image")
-    elif args.dry_run:
-        parser.error("--dry-run applies to resize only")
+    elif args.dry_run and args.command not in changes:
+        parser.error("--dry-run requires resize, enable-tools, disable-tools or upgrade-webui")
     elif args.context is None:
         args.context = DEFAULT_CONTEXT
     if args.dtype is None:
@@ -816,6 +1042,12 @@ def main():
     print(actual, NS, args.command,flush=True)
     if args.command=="resize":
         resize(args)
+        return
+    if args.command=="upgrade-webui":
+        upgrade_ui(args)
+        return
+    if args.command in ("enable-tools","disable-tools","test-tools"):
+        tool_mode(args)
         return
     if args.command=="webui":
         install_webui(args)
