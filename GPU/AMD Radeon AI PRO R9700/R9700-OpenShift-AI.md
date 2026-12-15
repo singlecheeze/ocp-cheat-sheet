@@ -1,14 +1,25 @@
 # Deploy Mistral NeMo Instruct 12B on a Radeon AI PRO R9700
 
-**OpenShift AI 3.5.6 · Bare metal · KServe Standard · Model validated 12–13 December 2026**
+**OpenShift AI 3.5.6 · Bare metal · KServe Standard · Lab validation 12–14 December 2026**
 
-Start with a newly installed, healthy OpenShift cluster and one physically installed R9700. This guide covers storage, GPU discovery, OpenShift AI, a non-root ROCm runtime, and the first chat request. It assumes no GPU operators, AI components, projects, model files or preloaded ROCm images.
+Deploy [Mistral NeMo Instruct 2407](https://huggingface.co/mistralai/Mistral-Nemo-Instruct-2407) in BF16 on one Radeon AI PRO R9700. Start with a healthy OpenShift cluster and the card installed. The steps cover storage, operators, GPU discovery, the non-root ROCm runtime, model staging and verification. No preloaded images or existing AI projects are assumed.
 
-The lab served [Mistral NeMo Instruct 2407](https://huggingface.co/mistralai/Mistral-Nemo-Instruct-2407) in BF16 on one card. It verified five weight shards totaling **22.813 GiB**, reached KServe Ready and returned a completion from `mistral-nemo-instruct-2407`. The deployment used a custom AMD image and a cluster-local API. The fresh-install steps reconstruct that environment from the recorded settings and vendor installation procedures. A complete rebuild on a second empty cluster has not been tested.
+**Choose your deployment in step 8.** Use `deploy --open-webui` for an authenticated Open WebUI 0.14.0 instance in the model project. The launcher configures the Mistral parser, multi-turn chat template and **Web Search through DDGS with Yahoo**. See [step 10.4](#104-verify-yahoo-web-search) to check the provider and enable search in new chats. Plain `deploy` starts the model alone. Both options default to **24,576 tokens** per sequence, including input and output.
 
-**The default context is 24,576 tokens (24K)** for one sequence, including input and output. The lab verified the limit on a running service and completed three requests with about 24,000 input tokens and 128 generated tokens each. If your service already reports `max_model_len = 24576`, skip the resize procedure.
+Already have the model PVC? Use [Rebuild Mistral and Open WebUI using the existing weights](#rebuild-mistral-and-open-webui-using-the-existing-weights) to repeat the application install without a model download.
 
-**Optional Open WebUI.** At step 8, use `python3 mistral-nemo.py deploy --open-webui` to create the model and its own authenticated WebUI in the same new project. Plain `deploy` remains model-only. New UI deployments use Open WebUI v0.14.0 and the vLLM Mistral tool parser. Existing installations can [enable tools](#104-enable-and-test-native-tool-calling) and [upgrade WebUI](#105-upgrade-an-existing-webui-to-v0140) independently. The lab confirmed the upgrade and tool smoke tests. The [revised role handling](#106-troubleshoot-the-http-400-about-alternating-roles) has been tested locally and needs a live browser check.
+### Verified in the lab
+
+| Check | Observed result |
+|---|---|
+| Model and GPU | Five verified weight shards totaling 22.813 GiB. KServe reached Ready on `ocp115.localdomain` using one `amd.com/gpu`. |
+| Context and generation | `/v1/models` reported `max_model_len = 24576`. Three requests each completed with about 24,000 input tokens and 128 output tokens. |
+| WebUI backend | Version 0.14.0 reported an administrator account and closed registration. The WebUI pod listed Mistral and received an authenticated chat response. |
+| Conversation history | All six synthetic histories passed against the live predictor. |
+| Native tool calling | The model requested `lookup_code` for Paris and returned `LYNX817` after receiving a simulated result. |
+| Direct search from the WebUI pod | DDGS 9.14.4 with the Yahoo backend returned three absolute HTTPS links, including AMD’s R9700 product page. Step 10.4 checks the full chat path separately. |
+
+The results describe the working lab configuration. The lab assembled it in stages. A complete rebuild on a second empty cluster and the final browser interaction are separate checks. Follow [step 10](#10-verify-the-dedicated-open-webui) to repeat the API tests and confirm chat in your browser.
 
 ## Installation sequence
 
@@ -17,7 +28,7 @@ Follow the numbered steps in order. Check each result before moving on. **Do not
 | Step | Task | Continue when |
 |---|---|---|
 | [1](#1-prepare-the-cluster) | Prepare the cluster | API and machine pools are healthy, target host identified |
-| [2](#2-provision-model-storage) | Provision model storage | A dynamic RWX filesystem can supply 40 GiB |
+| [2](#2-provision-model-storage) | Provision storage | 40 GiB RWX for the model and, if selected, 10 GiB RWO for WebUI |
 | [3](#3-check-the-host-driver) | Check the host driver | The R9700 is bound to `amdgpu` and KFD is available |
 | [4](#4-install-the-gpu-operators) | Install NFD, KMM and AMD GPU Operator | All three operators have succeeded |
 | [5](#5-register-the-r9700) | Apply the AMD DeviceConfig | The host advertises one allocatable AMD GPU |
@@ -25,7 +36,7 @@ Follow the numbered steps in order. Check each result before moving on. **Do not
 | [7](#7-validate-rocm-and-cache-the-image) | Validate the GPU and cache the RDNA image | GPU tests pass and the runtime is present |
 | [8](#8-deploy-mistral-nemo) | Deploy Mistral NeMo | Five shards verify and the predictor becomes ready |
 | [9](#9-verify-inference) | Verify inference | A chat request returns text and a model ID |
-| [10](#10-sign-in-to-the-dedicated-open-webui) | Optional · Sign in to the dedicated Open WebUI | The browser returns a Mistral response and saves the chat |
+| [10](#10-verify-the-dedicated-open-webui) | Optional · Verify the dedicated Open WebUI | Role and tool checks pass, chat history persists and a Yahoo search returns usable links |
 
 After installation, use [troubleshooting](#troubleshooting), [operations](#operations) and the [validated configuration](#validated-configuration) as needed.
 
@@ -37,6 +48,7 @@ After installation, use [troubleshooting](#troubleshooting), [operations](#opera
 - One schedulable node with a 32 GiB Radeon AI PRO R9700. The predictor requests 4 CPUs and 32 GiB of host RAM, with limits of 8 CPUs and 48 GiB. Reserve additional capacity for the platform, storage and other workloads. The separate staging pod requests 1 CPU and 4 GiB and has limits of 3 CPUs and 12 GiB.
 - DNS and trusted HTTPS from the cluster to operator and container registries, Docker Hub, Hugging Face and its download redirects, and the Python distribution hosts used by `uv`. Its fallback uses PyPI. New pods can need network access for Python even after the model is on disk.
 - For `--open-webui` only, provide a working OpenShift ingress controller, an application DNS wildcard, access to `ghcr.io` and 10 GiB of additional RWO storage. Allow 500 millicores and 1 GiB of RAM for the WebUI request, with limits of 2 CPUs and 4 GiB. Pick a cluster whose application Routes are accessible only to the intended audience. The flag creates a browser-facing HTTPS Route.
+- Web Search requires DNS and outbound HTTPS from the WebUI pod to Yahoo. Page retrieval also requires access to the destination site. Search terms leave the cluster, so use public test queries and keep sensitive data out of them. No provider key or separate search service is required.
 - A Linux administration host with Bash, `oc` matched to the cluster, Python 3.9 or later, `jq`, `unzip` and `column`. No local GPU or Python packages are required.
 
 **Version scope.** The lab started on OCP 4.22.22 with RHCOS 9.8. The [OpenShift AI 3.5 installation guide](https://docs.redhat.com/en/documentation/red_hat_openshift_ai_self-managed/3.5/html-single/installing_and_uninstalling_openshift_ai_self-managed/index) consulted for this runbook lists OCP 4.19–4.20 under platform requirements. Verify current vendor support before using the lab combination in production. See the [version table](#validated-configuration) before selecting operator channels.
@@ -338,7 +350,7 @@ The [model config](https://huggingface.co/mistralai/Mistral-Nemo-Instruct-2407/b
 
 Both `deploy` and `serve` default to **24,576 total tokens**. No context flag is needed. Budget for the entire rendered conversation, including the chat template and the response. Reserving 2,048 tokens for the response leaves 22,528 for input. To start smaller, append `--context 4096` to either command.
 
-Updating the script leaves a running service unchanged. To bring an older service up to 24K using its existing weights, follow [Increase context on an existing service](#increase-context-on-an-existing-service).
+With `--open-webui`, the launcher also starts vLLM with `--enable-auto-tool-choice --tool-call-parser mistral` and generates the compatible chat template under `/demo`. No separate activation command or edits to the model PVC are needed.
 
 Keep the Bash variables from steps 1 and 2. Check the expected cluster and storage class, then start one deployment. Allow the command to finish. The launcher creates the dedicated project, so leave that project name unused on the first run.
 
@@ -368,7 +380,7 @@ The script handles the following steps in order.
 3. **Download.** The CPU-only `mistral-nemo-stage` pod runs on a node advertising AMD capacity to use the cached image. It tests write access under `/weights`, prepares a Python 3.14 environment, verifies the chat template and downloads five sharded safetensors files. It skips the duplicate consolidated weights, avoiding about 24.5 GB of extra transfers.
 4. **Integrity.** It checks the index, file sizes and SHA-256 hashes against the pinned revision, then records a marker on the PVC. Leave the completed staging pod in place. Its annotations identify the revision and PVC used by `serve`.
 5. **Inference.** KServe mounts the model read-only. The predictor checks for an R9700 with `gfx1201` and verifies a BF16 matrix multiplication before launching vLLM. It requests one AMD GPU and has no hostname constraint. The launcher waits up to 25 minutes for Ready and sends a chat request.
-6. **Optional WebUI.** With `--open-webui`, the launcher checks the additional storage class before staging and creates a stable model API key before serving. Once chat works, it starts WebUI with a separate data volume and administrator credentials. It verifies the presence of an admin account, login enforcement, closed registration and a working authenticated model request from the WebUI pod before creating the browser Service and HTTPS Route. This stage can pull the WebUI image independently of the model’s image policy.
+6. **Optional WebUI.** With `--open-webui`, the launcher checks the additional storage class before staging and creates a stable model API key before serving. Once chat works, it starts WebUI with a separate data volume and administrator credentials. It verifies the presence of an admin account, login enforcement, closed registration and a working authenticated model request from the WebUI pod before creating the browser Service and HTTPS Route. This stage can pull the WebUI image independently of the model’s image policy. The WebUI Deployment sets the [Yahoo defaults](#104-verify-yahoo-web-search). Startup checks use the local model and do not send a public search query.
 
 ### 8.3 Follow progress
 
@@ -410,41 +422,73 @@ python3 mistral-nemo.py ask "Explain a Kubernetes pod in two sentences." --serve
 python3 mistral-nemo-bench.py --inspect --server "$R9700_SERVER"
 ```
 
-**Installation complete** when the Ready condition is true, the predictor requests one `amd.com/gpu` on the expected host, and the API returns a nonempty completion under the expected model name. Exact wording and token counts can vary. For a default deployment, confirm `active limit 24,576 total tokens` in the inspection output. If you set `--context`, check for that value instead. The [optional long-context benchmark](#optional-long-context-benchmark) exercises the 24K setting beyond the short chat test.
+**Model verification passes** when the Ready condition is true, the predictor requests one `amd.com/gpu` on the expected host, and the API returns a nonempty completion under the expected model name. Exact wording and token counts can vary. For a default deployment, confirm `active limit 24,576 total tokens` in the inspection output. If you set `--context`, check for that value instead. The [optional long-context benchmark](#optional-long-context-benchmark) exercises the 24K setting beyond the short chat test.
 
 The client uses `oc exec` in the ready predictor and calls `http://127.0.0.1:8080/v1/chat/completions` with a pod-local API key. The user running `ask` needs permission to execute in the pod. Model-only deployments rotate the key whenever the predictor starts. With `--open-webui`, the predictor reads the persistent key from `mistral-api-key` and keeps the same local client interface. External model Routes and dashboard Playground integration remain outside this procedure.
 
 ---
 
-## 10. Sign in to the dedicated Open WebUI
+## 10. Verify the dedicated Open WebUI
 
 Skip this step for a model-only deployment. With `--open-webui`, the launcher builds an independent instance in `mistral-nemo-instruct-2407`. It preconfigures the model connection, creates the first administrator on an empty database and disables public signup. No manual API key entry or existing WebUI is required.
 
 ### 10.1 Check the resources and get the URL
 
-Use the `$NS` value from step 1. Wait for `PASS` and an `Open WebUI: https://…` line from the launcher. To retrieve the URL again, run the following.
+Wait for the launcher to print the WebUI URL. The successful lab check reported the following before the URL.
+
+```text
+WebUI version 0.14.0
+PASS. Admin present, registration closed, model listed and chat answered from the WebUI pod.
+```
+
+Check both claims and retrieve the assigned URL.
 
 ```bash
 export NS='mistral-nemo-instruct-2407'
-oc -n "$NS" get deployment/open-webui pvc/open-webui-data
+oc -n "$NS" get deployment/open-webui pvc/open-webui-data pvc/mistral-nemo-weights
 oc -n "$NS" get svc/mistral-api svc/open-webui route/open-webui
 oc -n "$NS" get route open-webui -o jsonpath='https://{.spec.host}{"\n"}'
 ```
 
-Expect one available WebUI replica and a Bound data claim. Use the **HTTPS Route** in your browser. The browser talks to WebUI. Its backend uses the internal model address `http://mistral-api.mistral-nemo-instruct-2407.svc.cluster.local:8080/v1`.
+Expect one available WebUI replica and two `Bound` claims. The lab reported 40 GiB RWX on `ocs-storagecluster-cephfs` for weights and 10 GiB RWO on `ocs-storagecluster-ceph-rbd` for WebUI. Use the **HTTPS Route** in your browser. The browser talks to WebUI. Its backend uses the internal model address `http://mistral-api.mistral-nemo-instruct-2407.svc.cluster.local:8080/v1`.
 
 | Object in the Mistral project | Purpose |
 |---|---|
 | `open-webui` Deployment and service account | One non-root CPU pod, one worker, `Recreate` strategy and no mounted service account token |
 | `open-webui-data` PVC | 10 GiB RWO filesystem at `/app/backend/data` for SQLite accounts, settings, uploads and chat history |
-| `mistral-api-key` Secret | Shared application credential for the predictor and WebUI backend. Resizing keeps this credential. |
+| `mistral-api-key` Secret | Shared application credential for the predictor and WebUI backend. It persists across pod restarts. |
 | `open-webui-secrets` Secret | Independent signing key and initial administrator password |
 | `mistral-api` Service | Internal TCP 8080 to the KServe predictor, selected by `serving.kserve.io/inferenceservice` |
 | `open-webui` Service and Route | WebUI port 8080, edge TLS, HTTP redirect and 300-second router timeout |
 
 The UI uses the explicit release tag `ghcr.io/open-webui/open-webui:v0.14.0` with `IfNotPresent`. The launcher checks the version reported by the application before creating the Route. The launcher uses OpenShift’s project UID and group, drops all capabilities and requests no GPU for WebUI.
 
-### 10.2 Sign in and verify chat
+### 10.2 Verify conversation history and native tool calling
+
+Run these checks after the predictor is Ready. Both commands send synthetic requests directly to vLLM. They leave the running configuration unchanged and do not read saved chats.
+
+```bash
+python3 mistral-nemo.py test-roles --server "$R9700_SERVER"
+python3 mistral-nemo.py test-tools --server "$R9700_SERVER"
+```
+
+**Successful output from the live R9700 deployment on 14 December 2026**
+
+```text
+PASS ordinary two turns
+PASS consecutive users
+PASS multiple system messages
+PASS split assistant reply
+PASS empty tool list
+PASS user after a tool result
+All six synthetic histories accepted.
+PASS. Received a structured call for Paris.
+PASS. Model read the simulated result and returned LYNX817.
+```
+
+The first test verifies that the predictor accepts each conversation layout. The second verifies that vLLM returns a structured call and the model uses the simulated response. No external tool runs. The generated template joins adjacent text from the same speaker, treats empty call lists as text and preserves the link between each call and its result. The tokenizer on the read-only model claim stays unchanged.
+
+### 10.3 Sign in and verify browser chat
 
 1. Open the Route and use **Sign in**. The initial username is **`admin@mistral.example.com`**. This local account does not require a mailbox.
 2. In a private terminal, retrieve the generated initial password. Keep it out of logs, pasted diagnostics and screenshots.
@@ -457,209 +501,46 @@ printf '\n'
 
 3. Sign in and change the password in the account settings. The Secret supplies only the first password. Changing it later does not reset an existing database account. Keep the signing key stable and restrict read access to both Secrets and backups.
 4. Start a new text chat, select `mistral-nemo-instruct-2407` and ask “What is the capital of France? Reply with the city only.” Expect “Paris” or a similar answer. Reload the page and verify that the chat remains available.
-5. For a plain-chat baseline, set **Function Calling** to **Legacy** in the model’s advanced parameters and start a new chat. See step 10.4 to test Native mode. The 24,576-token budget includes the system prompt, history, retrieved content and response. Concurrent requests share one sequence slot.
+5. In the same chat, ask “Which country is that city in?” Confirm that the reply refers to France. Keep **Function Calling** on **Native** for tool use. If you have an approved read-only tool, try one request and a follow-up that uses its result.
+
+### 10.4 Verify Yahoo web search
+
+`deploy --open-webui` and `serve --open-webui` enable Web Search when creating the dedicated WebUI. No extra launcher flag is required. The five values below apply only to the WebUI container.
+
+| Admin Panel → Settings → Web Search | Deployment variable | Value |
+|---|---|---|
+| Web Search enabled | `ENABLE_WEB_SEARCH` | `true` |
+| Web Search Engine → DDGS | `WEB_SEARCH_ENGINE` | `duckduckgo` |
+| DDGS Backend → Yahoo | `DDGS_BACKEND` | `yahoo` |
+| Search Result Count | `WEB_SEARCH_RESULT_COUNT` | `3` |
+| Concurrent Requests | `WEB_SEARCH_CONCURRENT_REQUESTS` | `1` |
+
+Open WebUI uses `duckduckgo` as the internal name for DDGS. The separate `yahoo` value selects the provider. In the lab, Yahoo returned three usable links for the R9700 query. The other tested backends returned empty results, relative paths or a connection failure.
+
+**Check the Deployment.** This prints only the five search settings, without exposing credentials.
+
+```bash
+oc -n "$NS" get deployment open-webui -o json |
+  jq -r '.spec.template.spec.containers[] | select(.name=="open-webui") |
+    .env[] | select(.name | test("^(ENABLE_WEB_SEARCH|WEB_SEARCH_ENGINE|DDGS_BACKEND|WEB_SEARCH_RESULT_COUNT|WEB_SEARCH_CONCURRENT_REQUESTS)$")) |
+    "\(.name)=\(.value)"' | sort
+```
+
+**Check the effective settings.** In **Admin Panel → Settings → Web Search**, confirm the table above and save any changes. A retained `open-webui-data` PVC can contain administrator settings that override environment defaults. For an existing instance, set these values in the Admin Panel directly. There is no need to delete data, restart Mistral or download the model. An older Deployment can show no search variables even when its saved settings are correct.
+
+**Enable search in the chat.** In **Admin Panel → Settings → Models**, edit `mistral-nemo-instruct-2407`. Keep **Function Calling** set to **Native** and check the **Web Search** capability and the Web Search category under **Builtin Tools**. To start new conversations with search switched on, select **Default Features → Web Search** and save. For a single conversation, enable **+ → Web Search** in the chat input. Users also need Web Search permission.
+
+**Verify the complete path.** Open a new chat with Web Search on and send this prompt.
+
+> Use search_web to search for “AMD Radeon AI PRO R9700 specifications”. Request three results and show only the titles and exact URLs returned by the tool. If the tool fails, report the error and stop.
+
+Expand the `search_web` result. Look for relevant titles and full `https://` or `http://` URLs. Results can change over time. The lab’s direct query returned TechPowerUp, AMD and GPU Smith. If the tool returned an error, disregard any links generated afterward. The launcher's `test-tools` command checks a simulated function call separately.
+
+To check page retrieval, ask the model to call `fetch_url` with the `url` argument set to a public link from the results. Confirm the tool output contains page text. A destination site can restrict page retrieval even when search succeeds.
+
+**Installation complete.** Confirm that the API checks passed, the browser displays both turns after a refresh and the search tool returned usable results. The 24,576-token budget covers the system prompt, tool definitions, chat history, retrieved content and response. Requests share one sequence slot. For failures, see [WebUI troubleshooting](#webui-troubleshooting).
 
 **Access boundary.** Anyone who can reach the application Route can reach its sign-in page. Restrict ingress to the intended audience. The router terminates TLS and the internal connections use HTTP. Review namespace network policies for router access to WebUI, DNS and WebUI-to-predictor traffic on port 8080. A ClusterIP alone does not restrict clients. The [vLLM API key](https://docs.vllm.ai/en/latest/usage/security/) protects only certain endpoints. Keep the model internal.
-
-### 10.3 Recover an interrupted UI installation
-
-If the model is Ready and the UI step failed, keep the model running. Inspect the following resources. Some may be absent if startup stopped early.
-
-```bash
-oc -n "$NS" get pods,pvc,svc,route -o wide
-oc -n "$NS" get events --sort-by=.metadata.creationTimestamp | tail -30
-oc -n "$NS" logs deployment/open-webui --tail=60
-oc -n "$NS" get endpointslices.discovery.k8s.io \
-  -l kubernetes.io/service-name=mistral-api
-```
-
-| Symptom | Action |
-|---|---|
-| `open-webui-data` Pending | Check RWO provisioning, capacity, quota, and pod scheduling. Verify the selected class supports a filesystem mount. |
-| WebUI image pull fails | Check registry reachability and pull credentials for `ghcr.io`. Leave the working ROCm image and model PVC in place. |
-| No administrator or registration still open | The launcher withholds the initial Route. Check the pinned image, database permissions, Secret references and startup logs. Do not enable anonymous access. |
-| Model probe times out or returns 401 | Check KServe readiness, the `mistral-api` endpoints, network policies and the `mistral-api-key` Secret references on both workloads. |
-| Route admission pending | Inspect `oc -n "$NS" describe route open-webui` and the ingress controller. |
-| Model works through `ask` but the browser cannot find it | Check **Admin Panel → Settings → Connections** against the internal address in step 10.1. Saved configuration can override environment defaults. |
-
-After correcting the cause, retry just the UI step. This checks the existing predictor, reuses matching resources, creates missing ones, and repeats the connection checks. It never stages weights, restarts Mistral or replaces unrelated objects.
-
-```bash
-python3 mistral-nemo.py webui --server "$R9700_SERVER"
-```
-
-If the first attempt stopped before creating the UI claim and you selected a different RWO class, also supply `--webui-storage-class "$WEBUI_SC"`. Once created, the launcher uses the claim’s class.
-
-The `webui` command requires a predictor started with `--open-webui`. To enable the UI after a model-only deployment, use [stop and restart](#stop-and-restart-without-downloading-weights-again) with `serve --open-webui` during a maintenance window. This briefly interrupts the model and retains its verified weights.
-
-### 10.4 Enable and test native tool calling
-
-The error `"auto" tool choice requires --enable-auto-tool-choice and --tool-call-parser to be set` comes from the running vLLM process. Open WebUI can send native tool definitions even for a simple prompt. Changing the UI image alone leaves the predictor command unchanged.
-
-**Immediate workaround with no restart.** In **Admin Panel → Settings → Models**, edit `mistral-nemo-instruct-2407`, open **Advanced Params** and set **Function Calling** to **Legacy**. Older builds may call the non-native mode **Default**. Save, clear any per-chat Native override, and start a new chat. Disable **Builtin Tools** and deselect attached tools for a plain text test if needed.
-
-**Fresh deployment.** With `deploy --open-webui` or `serve --open-webui`, the launcher starts vLLM with `--enable-auto-tool-choice --tool-call-parser mistral`. Model-only deployments keep the previous plain-chat settings. For a new UI deployment, go directly to the test below.
-
-**Existing deployment.** From the updated bundle, set the API target from step 1. Finish active requests before applying the change. The preview renders four short histories with the revised template from the mounted model and validates the KServe patch on the API server.
-
-```bash
-export NS='mistral-nemo-instruct-2407'
-export R9700_SERVER='https://api.ocp4.localdomain:6443'
-python3 mistral-nemo.py enable-tools --dry-run --server "$R9700_SERVER"
-```
-
-After the preview passes, apply the patch. It uses `Recreate`, interrupts Mistral once and keeps the current context, GPU settings, credentials and read-only model claim. It starts no download job. The new pod may still download its small Python interpreter during startup.
-
-```bash
-python3 mistral-nemo.py enable-tools --server "$R9700_SERVER"
-```
-
-**Test.** The apply command checks the replacement predictor, sends a text chat and runs the following diagnostic automatically. Use the same diagnostic independently after a fresh deployment or to retry a failed test.
-
-```bash
-python3 mistral-nemo.py test-tools --server "$R9700_SERVER"
-```
-
-Look for a structured `lookup_code` call for Paris and the simulated result `LYNX817`. The test makes two non-streaming requests and runs no external tool. Run `python3 mistral-nemo.py test-roles --server "$R9700_SERVER"` for the additional conversation checks in step 10.6. A failure after the predictor has restarted leaves the patch applied. If the API accepts the request but the model does not return the expected call, inspect the model output and template before adding real tools.
-
-Once both checks pass, switch **Function Calling** to **Native**, save and open a new chat. Test a plain question and then one permitted, read-only tool. Confirm the tool result appears in the response. This browser test covers WebUI’s streaming behavior. Keep tool permissions narrow and disable unused built-in categories. Tool schemas count against the 24,576-token budget.
-
-**Template compatibility.** The pinned NeMo tokenizer expects nine-character IDs in tool history. The launcher derives `/demo/nemo-tools.jinja` from the staged tokenizer configuration at startup. Both the call and its result use the last nine characters when replaying longer IDs, following the [vLLM Mistral guidance](https://docs.vllm.ai/en/v0.23.0/features/tool_calling/). It preserves `--tokenizer-mode hf`, leaves the original PVC untouched and rejects unexpected template layouts. Avoid IDs with identical nine-character suffixes in the same conversation.
-
-**Rollback.** If the predictor fails to start, or you prefer the old chat mode, switch the UI to Legacy and run the following. This removes the extra flags and local template generation, restarts the predictor and retains its memory and storage settings. A future `serve --open-webui` enables native tools again.
-
-```bash
-python3 mistral-nemo.py disable-tools --server "$R9700_SERVER"
-```
-
-### 10.5 Upgrade an existing WebUI to v0.14.0
-
-Already on v0.14.0? For failures in multi-turn chats, see [role handling](#106-troubleshoot-the-http-400-about-alternating-roles). For cleanup after validation, see [snapshot removal](#107-remove-a-webui-upgrade-snapshot).
-
-Skip this section for a fresh install using the current launcher. The previous launcher used a fixed image digest. A notification in the browser cannot change the OpenShift Deployment. Check the image and **running application version** first.
-
-```bash
-export NS='mistral-nemo-instruct-2407'
-export R9700_SERVER='https://api.ocp4.localdomain:6443'
-oc -n "$NS" get deployment open-webui -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
-oc -n "$NS" exec deployment/open-webui -c open-webui -- python3 -c \
-  'import json,urllib.request; print(json.load(urllib.request.urlopen("http://127.0.0.1:8080/api/version"))["version"])'
-oc get volumesnapshotclass -o custom-columns='NAME:.metadata.name,DRIVER:.driver'
-```
-
-The [v0.14.0 release](https://github.com/open-webui/open-webui/releases/tag/v0.14.0) changes the database schema. Schedule downtime for WebUI. Keep an independent backup of the WebUI data and protect the signing and API Secrets using your normal backup process. The launcher also takes a CSI snapshot of `open-webui-data`. A storage snapshot does not back up Secrets or protect against loss of the storage cluster.
-
-```bash
-python3 mistral-nemo.py upgrade-webui --dry-run --server "$R9700_SERVER"
-```
-
-The preview checks the original image, single-replica Deployment, `Recreate` strategy, UI claim and snapshot class. If the driver has several classes, append `--snapshot-class NAME` with the matching RBD snapshot class to both commands. If there is no compatible class, resolve snapshot support before upgrading. A successful preview cannot guarantee the actual snapshot, image pull or migration will succeed.
-
-```bash
-python3 mistral-nemo.py upgrade-webui --server "$R9700_SERVER"
-```
-
-The launcher stops the single SQLite writer, waits for its pod to leave, creates a snapshot, waits for `readyToUse` and changes just the WebUI image and replica count. Record the snapshot name printed by the command. It retains both PVCs, Secrets, the Route and the running Mistral predictor. It can pull the WebUI image. It never fetches model weights.
-
-Verify `WebUI version 0.14.0`, then refresh your browser, sign in and check an existing chat and a new response. The post-upgrade check also needs Mistral Ready. If the image is already updated, `python3 mistral-nemo.py webui --server "$R9700_SERVER"` retries the UI checks.
-
-**If the update stops**, inspect the Deployment, events and snapshot before acting.
-
-```bash
-oc -n "$NS" get deployment,pods -l app.kubernetes.io/component=open-webui
-oc -n "$NS" get volumesnapshot
-oc -n "$NS" get events --sort-by=.metadata.creationTimestamp | tail -25
-```
-
-If the snapshot fails before the image change, the launcher attempts to resume the old UI. If the new image has started, avoid an image-only downgrade against a migrated database. For recovery, stop WebUI, restore the recorded snapshot to a separate compatible RWO claim, and use that restored volume with the original image and signing key. Keep the migrated claim intact until recovery is verified.
-
-### 10.6 Troubleshoot the HTTP 400 about alternating roles
-
-The lab verified that Open WebUI reached 0.14.0, the predictor retained 24,576 tokens, the template handled a long tool ID, and a simulated tool call returned `LYNX817`. The browser later received `After the optional system message, conversation roles must alternate user/assistant/user/assistant/...`. This exception originates in the [pinned NeMo template](https://huggingface.co/mistralai/Mistral-Nemo-Instruct-2407/blob/04d8a90549d23fc6bd7f642064003592df51e9b3/tokenizer_config.json). The log does not identify the offending sequence. Snapshot deletion has no effect on prompt rendering.
-
-**First isolate the history.** Keep the failing chat for comparison. Start a new text-only chat with no attachments, extra tools or custom instructions. Ask “What is the capital of France?” and then “What country is that in?” If only the old thread fails, continue in a fresh thread while testing. If the error appears after a tool call, retry with one permitted tool and a follow-up. There is no need to clear the WebUI database.
-
-**Existing installations with native tools enabled.** Use the revised launcher. Run the diagnostic separately before and after the change. A failure on the old template is expected. The command sends six short, synthetic, non-streaming requests directly to vLLM and prints labels and outcomes. It does not read WebUI chats, log prompts or execute tools. A nonzero exit means one or more checks failed.
-
-```bash
-export R9700_SERVER='https://api.ocp4.localdomain:6443'
-python3 mistral-nemo.py test-roles --server "$R9700_SERVER"
-```
-
-| Synthetic history | Previous template, local rendering | Revised template, local rendering |
-|---|---|---|
-| Ordinary two-turn conversation | Accepted | Accepted |
-| Consecutive user messages | Rejected | Accepted |
-| Two system messages | Rejected | Accepted |
-| Adjacent assistant text fragments | Rejected | Accepted |
-| Assistant text with `tool_calls: []` followed by a user | Rejected | Accepted |
-| New user after a tool result without a final assistant reply | Rejected | Accepted |
-
-If the tests report role alternation, update the predictor during a quiet interval. Use the same `enable-tools` command as step 10.4. The revised launcher recognizes the older template even when both tool flags are already present. Preview first.
-
-```bash
-python3 mistral-nemo.py enable-tools --dry-run --server "$R9700_SERVER"
-```
-
-After a successful preview, apply the change and retest. Expect one predictor replacement. WebUI, its data, credentials and the model PVC stay in place. No weight download or WebUI upgrade is involved.
-
-```bash
-python3 mistral-nemo.py enable-tools --server "$R9700_SERVER"
-python3 mistral-nemo.py test-roles --server "$R9700_SERVER"
-```
-
-The revised template joins adjacent text from the same speaker, treats empty call lists as plain replies and combines system text in order at the latest user instruction. It preserves the call/result boundaries and nine-character tool ID mapping. It requires a user turn first after system messages are collected. It rejects unsupported roles and nontext user content. It is generated in `/demo` and leaves the original tokenizer files unchanged.
-
-Verify the same conversation in the browser, including a follow-up after a tool result. These synthetic tests measure request acceptance. They cannot establish the precise cause of a particular browser request. If it still fails, record which step fails, whether the thread is new, active tools and the message role order if available. Avoid sharing private chat contents, headers or keys.
-
-To restore the previous strict template while keeping native tools, run the following. This restarts only the predictor. A later `serve --open-webui` uses the revised default again.
-
-```bash
-python3 mistral-nemo.py enable-tools --previous-template --server "$R9700_SERVER"
-```
-
-### 10.7 Remove a WebUI upgrade snapshot
-
-Keep the pre-upgrade recovery point until you are comfortable with the migrated accounts and chat history or have another verified backup. Removing a snapshot does not stop the service or delete either live PVC. It removes a rollback option. Use the name from the actual `Retain snapshot … for recovery` line. A preview marked `server dry run` creates no stored snapshot.
-
-List candidates. The real snapshot in the lab was `open-webui-before-0140-2d3016c8`. Use your own exact name for a different upgrade.
-
-```bash
-export NS='mistral-nemo-instruct-2407'
-export R9700_SERVER='https://api.ocp4.localdomain:6443'
-oc -n "$NS" get volumesnapshot \
-  -o custom-columns='NAME:.metadata.name,SOURCE:.spec.source.persistentVolumeClaimName,READY:.status.readyToUse,CONTENT:.status.boundVolumeSnapshotContentName'
-export SNAP='open-webui-before-0140-2d3016c8'
-```
-
-Check that the source is `open-webui-data`. The block below checks the cluster URL, source, snapshot name and binding. It proceeds only when the bound content has `Delete` policy. Run it **only when ready to permanently remove this recovery point**.
-
-```bash
-(
-  set -euo pipefail
-  [[ "$(oc whoami --show-server)" == "$R9700_SERVER" ]]
-  [[ "$NS" == mistral-nemo-instruct-2407 && "$SNAP" =~ ^open-webui-before-0140-[0-9a-f]{8}$ ]]
-  source_json=$(oc -n "$NS" get volumesnapshot "$SNAP" -o json)
-  content=$(jq -er 'select(.spec.source.persistentVolumeClaimName=="open-webui-data")
-                    | .status.boundVolumeSnapshotContentName | select(length>0)' <<<"$source_json")
-  uid=$(jq -er '.metadata.uid' <<<"$source_json")
-  policy=$(oc get volumesnapshotcontent "$content" -o json |
-    jq -er --arg uid "$uid" --arg ns "$NS" --arg snap "$SNAP" '
-      select(.spec.volumeSnapshotRef.uid==$uid and
-             .spec.volumeSnapshotRef.namespace==$ns and .spec.volumeSnapshotRef.name==$snap)
-      | .spec.deletionPolicy')
-  printf 'Content %s, deletion policy %s\n' "$content" "$policy"
-  if [[ "$policy" != Delete ]]; then
-    echo 'Stopped. Review the retention policy with your storage administrator.'
-    exit 1
-  fi
-  oc -n "$NS" delete volumesnapshot "$SNAP" --wait=true --timeout=2m
-  oc wait --for=delete "volumesnapshotcontent/$content" --timeout=2m
-  oc -n "$NS" get pvc open-webui-data mistral-nemo-weights
-)
-```
-
-With `Delete`, the CSI controller removes the bound content and its storage snapshot. With `Retain`, deleting only the namespaced object leaves the storage snapshot and content behind. The block stops before unlinking them. If deletion is slow, inspect the named content and CSI events. Leave finalizers and the shared snapshot class intact. See [Kubernetes snapshot deletion](https://kubernetes.io/docs/concepts/storage/volume-snapshots/#delete).
 
 ---
 
@@ -684,7 +565,67 @@ oc get events -n "$NS" --sort-by=.metadata.creationTimestamp | tail -25
 | Hub transfer or shard verification fails | Check DNS, TLS, storage and Hub rate limits. After correcting the cause, retry step 8.2 if the service does not exist. The launcher reuses valid local files and verifies them again |
 | Interrupted terminal session | Inspect status. If only staging exists, retry step 8.2 to reconnect. If the service already exists, follow its logs and use `ask` when ready |
 | Predictor remains Pending | Inspect scheduler events for insufficient CPU, RAM or GPU and check the warm-up pod has terminated. Allocatable capacity does not subtract resources held by other pods |
-| GPU memory error | Check the card, usable VRAM, BF16, one sequence and 0.92 memory budget. If the weights load but the KV cache cannot fit 24,576 tokens, [recover at 4,096](#roll-back-or-recover) and inspect capacity |
+| GPU memory error | Check the card, usable VRAM, BF16, one sequence and 0.92 memory budget. If the weights load but the KV cache cannot fit 24,576 tokens, inspect the startup log. Use a smaller explicit `--context` when starting the predictor with the retained weights |
+
+### WebUI troubleshooting
+
+If the model is Ready and the UI step failed, keep the model running. Inspect the following resources. Some may be absent if startup stopped early.
+
+```bash
+oc -n "$NS" get pods,pvc,svc,route -o wide
+oc -n "$NS" get events --sort-by=.metadata.creationTimestamp | tail -30
+oc -n "$NS" logs deployment/open-webui --tail=60
+oc -n "$NS" get endpointslices.discovery.k8s.io \
+  -l kubernetes.io/service-name=mistral-api
+```
+
+| Symptom | Action |
+|---|---|
+| `open-webui-data` Pending | Check RWO provisioning, capacity, quota, and pod scheduling. Verify the selected class supports a filesystem mount. |
+| WebUI image pull fails | Check registry reachability and pull credentials for `ghcr.io`. Leave the working ROCm image and model PVC in place. |
+| No administrator or registration still open | The launcher withholds the initial Route. Check the pinned image, database permissions, Secret references and startup logs. Do not enable anonymous access. |
+| Model probe times out or returns 401 | Check KServe readiness, the `mistral-api` endpoints, network policies and the `mistral-api-key` Secret references on both workloads. |
+| HTTP 400 about alternating roles | Repeat [step 10.2](#102-verify-conversation-history-and-native-tool-calling). If all six pass, start a new text-only chat without attachments or extra tools. Check for missing user turns or custom instructions in the affected chat. |
+| Tool call rejected | Confirm you deployed with `--open-webui`, run `test-tools` and check the predictor logs. For browser-only failures, check Native mode and the selected tool permissions. |
+| Web Search missing or `Tool "fetch_url" not found` | Check the instance, model, group permissions and chat toggle in [step 10.4](#104-verify-yahoo-web-search). Start a new chat after saving. |
+| `No GOOGLE_PSE_API_KEY or GOOGLE_PSE_ENGINE_ID` | Check saved settings. Select DDGS and Yahoo, save and start a new chat. Yahoo requires no Google credentials. |
+| `No results found` or relative `/go/v1/` paths | Verify the selected backend is Yahoo. Use the direct check below to isolate provider and connectivity issues. |
+| Route admission pending | Inspect `oc -n "$NS" describe route open-webui` and the ingress controller. |
+| Model works through `ask` but the browser cannot find it | Check **Admin Panel → Settings → Connections** against the internal address in step 10.1. Saved configuration can override environment defaults. |
+
+**Test Yahoo directly from the WebUI pod.** The following optional command sends one public query using the installed DDGS package. It bypasses chat and saved WebUI settings. It does not change the deployment.
+
+```bash
+oc -n "$NS" exec -i deployment/open-webui -c open-webui -- python3 - <<'PYTHON'
+from importlib.metadata import version
+from urllib.parse import urlsplit
+from ddgs import DDGS
+
+print("DDGS", version("ddgs"), flush=True)
+rows = list(DDGS(timeout=15).text("AMD Radeon AI PRO R9700 specifications",
+                                  backend="yahoo", max_results=3))
+usable = 0
+for row in rows:
+    url = row.get("href") or ""
+    parsed = urlsplit(url)
+    if parsed.scheme in ("https", "http") and parsed.hostname:
+        print(row.get("title"), url)
+        usable += 1
+if not usable:
+    raise SystemExit("No usable Yahoo links returned")
+print("Usable links", usable)
+PYTHON
+```
+
+If this works and chat fails, check saved provider settings, model tools, permissions and the chat toggle. If the direct check fails, inspect the error, DNS, HTTPS egress and provider availability before changing inference settings.
+
+For an interrupted `--open-webui` installation, correct the cause and retry just the UI step. This checks the existing predictor, reuses matching resources, creates missing ones, and repeats the connection checks. It never stages weights, restarts Mistral or replaces unrelated objects.
+
+```bash
+python3 mistral-nemo.py webui --server "$R9700_SERVER"
+```
+
+If the first attempt stopped before creating the UI claim and you selected a different RWO class, also supply `--webui-storage-class "$WEBUI_SC"`. Once created, the launcher uses the claim’s class.
 
 ### CephFS group configuration
 
@@ -762,13 +703,11 @@ The updated diagnostic separates the live comparison from the effect of the flag
 
 ## Operations
 
-### Increase context on an existing service
-
-**Skip resizing if the live limit is already 24,576.** Check with `python3 mistral-nemo-bench.py --inspect --server "$R9700_SERVER"`. An older service can adopt the new default with an explicit `resize --context 24576`. The launcher always requires a target for `resize`.
+### Context and performance
 
 #### Baseline on 13 December 2026
 
-The lab resized the existing service from 4,096 to **24,576** using the same read-only PVC. The replacement predictor reported `max_model_len = 24576` through `/v1/models` and passed a chat smoke test. The following measurements came from that live resize and the earlier 4,096-token baseline.
+The lab tested the 24,576-token configuration on one R9700 in `ocp115.localdomain`. The first two rows show the current default. The last two preserve the 4,096-token measurements for comparison.
 
 | Context limit | Input tokens | Output tokens | Time to first text | Decode | Overall | Elapsed |
 |---:|---:|---:|---:|---:|---:|---:|
@@ -783,7 +722,7 @@ The R9700 on `ocp115.localdomain` reported 29.859 GiB total, 27.631 GiB used bef
 
 | Total context | BF16 cache payload | Headroom versus 27,072 | Use |
 |---:|---:|---:|---|
-| 4,096 | 0.625 GiB | 22,976 tokens | Original limit and rollback target |
+| 4,096 | 0.625 GiB | 22,976 tokens | Smaller measured configuration |
 | 16,384 | 2.500 GiB | 10,688 tokens | Smaller alternative |
 | 23,552 | 3.594 GiB | 3,520 tokens | Benchmark planning estimate with a 10% margin, rounded down |
 | **24,576** | **3.750 GiB** | **2,496 tokens** | **Validated default**, 9.2% cache headroom |
@@ -791,29 +730,9 @@ The R9700 on `ocp115.localdomain` reported 29.859 GiB total, 27.631 GiB used bef
 
 The 2,496 spare cache tokens are outside the request budget. The benchmark's 10% margin is a planning aid. The launcher accepts integer limits from 2,048 through 27,072, but vLLM profiles memory at each start and capacity can change. The validated configuration uses BF16, one sequence, 0.92 GPU memory utilization and chunked prefill of 1,024 tokens.
 
-#### Change the running predictor
-
-**Plan for downtime.** Finish active requests first. The [KServe Recreate strategy](https://kserve.github.io/website/docs/0.16/reference/crd-api) releases the old predictor's GPU before starting its replacement. The optional WebUI stays up, but chats pause until the replacement predictor is ready. Its Secret-backed API key survives the resize. A model-only deployment rotates its local API key.
-
-Run from the updated bundle with the expected API variable from step 1. For the original lab API, the launcher and benchmark also accept their default server. The preview verifies the PVC, checks the mounted marker, index and five nonempty shard files, and asks the API server to validate the patch. It does not rehash or redownload the weights.
-
-```bash
-python3 mistral-nemo.py resize --context 24576 --server "$R9700_SERVER" --dry-run
-```
-
-After the preview succeeds, apply the change once.
-
-```bash
-python3 mistral-nemo.py resize --context 24576 --server "$R9700_SERVER"
-```
-
-The script changes only `MODEL_CONTEXT` and the predictor deployment strategy. It keeps the read-only claim `mistral-nemo-weights` and `imagePullPolicy: Never`. The new process reads the model from CephFS into GPU memory. Python setup in the fresh pod may still fetch about 34 MiB via uv. No model download is needed, even if the completed staging pod has expired. The command waits for the matching Ready pod, checks its reported `max_model_len` through `/v1/models` and runs a short chat test. An admission dry run alone cannot verify GPU memory fit.
-
-Look for `Verified /v1/models max_model_len = 24576` and a nonempty response. The resize is complete once both checks pass.
-
 #### Optional long-context benchmark
 
-Run this during a quiet interval on a ready 24K service. It works after a fresh deployment or a resize.
+Run this optional performance check during a quiet interval after the 24K predictor is Ready.
 
 ```bash
 python3 mistral-nemo-bench.py --inspect --server "$R9700_SERVER"
@@ -822,21 +741,63 @@ python3 mistral-nemo-bench.py --long-prompt 24000 --tokens 128 --repeats 3 --ser
 
 Confirm the LONG result actually reports around 24,000 input tokens. The default benchmark caps its synthetic long prompt at 8,192 unless overridden. Synthetic padding tests request length and speed. Check representative documents separately for retrieval quality.
 
-#### Roll back or recover
+### Rebuild Mistral and Open WebUI using the existing weights
 
-If the new engine fails to start, inspect the status. You can interrupt the local wait with Ctrl+C after the patch has been accepted. This leaves the cluster rollout in progress. Run the following from the same directory to restore the original limit. The smaller-limit recovery can proceed without a Ready pod. It keeps the single-GPU Recreate strategy.
+Use this procedure to repeat the application installation in the existing project. It preserves `mistral-nemo-weights`, the **40 GiB CephFS claim** with **22.813 GiB** of verified shards, and keeps the completed staging pod if present. It leaves the namespace, GPU configuration, operators and snapshots alone. A rebuild interrupts inference and WebUI access. Use a maintenance window and avoid concurrent edits.
+
+| Goal | Command | WebUI accounts, chats, files and credentials |
+|---|---|---|
+| Free the GPU temporarily | `stop` | Kept. WebUI stays online. |
+| Recreate both applications with existing user data | `cleanup` | Kept. The original login still works after redeployment. |
+| Test a first login with an empty WebUI database | `cleanup --reset-webui` | **Deleted.** Redeployment generates new credentials. |
+
+**1. Preview the fresh installation test.** Use the updated launcher from the ZIP. Check the cluster URL and record the model PVC UID and volume for comparison. The examples use the lab values. Change the server and WebUI class if needed.
 
 ```bash
-python3 mistral-nemo.py status --server "$R9700_SERVER"
-python3 mistral-nemo.py resize --context 4096 --server "$R9700_SERVER"
+export R9700_SERVER='https://api.ocp4.localdomain:6443'
+export NS='mistral-nemo-instruct-2407'
+export WEBUI_SC='ocs-storagecluster-ceph-rbd'
+oc whoami --show-server
+oc -n "$NS" get pvc -o custom-columns='NAME:.metadata.name,UID:.metadata.uid,PV:.spec.volumeName,STATE:.status.phase'
+python3 mistral-nemo.py cleanup --reset-webui --dry-run --server "$R9700_SERVER"
 ```
 
-A missing runtime image requires restoring the image cache from step 7. A lower context does not resolve a missing image. If an older KServe installation rejects the Recreate field during the preview, the existing service is untouched. With the completed, successful stage record and original PVC still present, the stop and serve procedure below is an alternative.
+The preview performs read-only API checks. Confirm `KEEP` for `mistral-nemo-weights` and the project. The deletion plan includes the Mistral InferenceService, the WebUI Route, Deployment, service account and both Services (`open-webui` and `mistral-api`) when present. Cleanup targets only the named, launcher-labeled resources. KServe and Kubernetes remove their dependent workloads.
 
+**2. Remove the applications.** The following command also deletes `open-webui-data`, `open-webui-secrets` and `mistral-api-key`. **Treat this as permanent loss of WebUI accounts, conversations, uploads, settings and credentials.** No backup is created. If you need this data, omit `--reset-webui` from both the preview and the actual cleanup.
+
+```bash
+python3 mistral-nemo.py cleanup --reset-webui --server "$R9700_SERVER"
+```
+
+Wait for `Cleanup complete`. When a predictor is Ready, the launcher checks the marker, index and five nonempty shards through that pod before deletion. It checks the model PVC UID and volume again after cleanup. If interrupted, inspect the remaining objects and rerun the preview with the same flags. Resolve any ownership, mount or storage errors before retrying. Never delete the project to clear an error.
+
+**3. Redeploy from the retained PVC.** Confirm the claim is still `Bound` and has the original UID and volume. Use `--reuse-weights` every time you want to prohibit a model download.
+
+```bash
+oc -n "$NS" get pvc mistral-nemo-weights \
+  -o custom-columns='NAME:.metadata.name,UID:.metadata.uid,PV:.spec.volumeName,STATE:.status.phase'
+python3 mistral-nemo.py deploy --open-webui --reuse-weights \
+  --server "$R9700_SERVER" --webui-storage-class "$WEBUI_SC"
+```
+
+- A matching `Succeeded` staging pod lets the launcher skip downloading and rehashing. It checks the recorded revision and PVC UID. The predictor reads the marker on its read-only mount.
+- If OpenShift removed that pod, the launcher creates a CPU-only verifier using the cached ROCm image. It mounts the claim read-only, checks local metadata and hashes all five shards against the [recorded SHA-256 values](#verified-model-files). This reads about 22.8 GiB from CephFS. A failed check stops deployment without falling back to a Hub download.
+- A missing model claim, unexpected ownership or a mismatched staging record requires investigation. `--reuse-weights` never provisions replacement model storage. Keep the RDNA image cached as in [step 7.3](#73-cache-the-rdna-vllm-image). The Python bootstrap and WebUI image may still need network access.
+
+**4. Verify the rebuild.** Confirm both claims are `Bound`. After a reset the WebUI PVC should have a new UID. The model PVC should have the original UID. Run the conversation and tool tests.
+
+```bash
+oc -n "$NS" get pvc -o custom-columns='NAME:.metadata.name,UID:.metadata.uid,PV:.spec.volumeName,STATE:.status.phase'
+python3 mistral-nemo.py test-roles --server "$R9700_SERVER"
+python3 mistral-nemo.py test-tools --server "$R9700_SERVER"
+```
+
+Expect six accepted histories, a structured call for Paris and the simulated result `LYNX817`. Follow [step 10](#10-verify-the-dedicated-open-webui) for the Route and login. After `--reset-webui`, retrieve the **new** password for `admin@mistral.example.com` and verify that chat history starts empty. When retaining WebUI data, use your existing password.
 
 ### Stop and restart without downloading weights again
 
-Use this route to release the GPU completely. A new `serve` defaults to 24,576 tokens. To keep a smaller limit after a rollback, pass it again when recreating the service, for example `serve --context 4096`.
+A new `serve` defaults to 24,576 tokens. If you chose another limit, pass the same `--context` value when restarting.
 
 To free the GPU, remove the labeled Mistral InferenceService and retain the claim and stage record. If deployed, WebUI stays online with its Route, accounts, chats, Secrets and data PVC. Model requests fail until you resume serving.
 
@@ -845,9 +806,9 @@ python3 mistral-nemo.py stop --server "$R9700_SERVER"
 oc get pods -n "$NS"
 ```
 
-When you want to resume, confirm the previous predictor has terminated. If the completed staging pod has been garbage collected, run `python3 mistral-nemo.py stage --server "$R9700_SERVER" --storage-class "$MODEL_SC"` first to reverify the retained files. Confirm the image is still cached on the GPU node.
+When you want to resume, confirm the previous predictor has terminated. If the completed staging pod has been garbage collected, run `python3 mistral-nemo.py stage --reuse-weights --server "$R9700_SERVER"` first to reverify the retained files. Confirm the image is still cached on the GPU node.
 
-Choose the resume command matching your installation. **With the dedicated UI**, keep `--open-webui` so the predictor reuses the existing API key and the launcher checks the connection. The same command can add WebUI for the first time. If you chose another RWO class and there is no existing UI claim, append `--webui-storage-class "$WEBUI_SC"`.
+Choose the resume command matching your installation. **With the dedicated UI**, keep `--open-webui` so the predictor reuses the existing API key and the launcher checks the connection. The launcher reuses the WebUI claim and its storage class.
 
 ```bash
 python3 mistral-nemo.py serve --open-webui --server "$R9700_SERVER"
@@ -896,7 +857,7 @@ The optional `tests/r9700-idle.sh` is hardcoded to the lab node and PCI address.
 
 ## Validated configuration
 
-The 12 December 2026 lab used a three-node compact bare metal cluster. Each node also had an NVIDIA A40. The R9700 was on `ocp115.localdomain` with an AMD EPYC 9554, PCI ID `1002:7551` and 64 compute units. The other two nodes retained their NVIDIA allocations. The AMD-only path does not require NVIDIA software.
+The lab used a three-node compact bare metal cluster. Each node also had an NVIDIA A40. The R9700 was on `ocp115.localdomain` with an AMD EPYC 9554, PCI ID `1002:7551` and 64 compute units. The other two nodes retained their NVIDIA allocations. The AMD-only path does not require NVIDIA software.
 
 The table records observed versions. The OLM channels can move, the AMD image is referenced by tag, and the Python bootstrap resolves the 3.14 series. Capture the actual versions and image IDs on each installation.
 
@@ -915,6 +876,8 @@ The table records observed versions. The OLM channels can move, the AMD image is
 | AMD RDNA image | `docker.io/rocm/vllm:rocm7.14.1_rdna_ubuntu24.04_py3.14_pytorch_2.11_vllm_0.23.0` | Working custom predictor |
 | Actual Python stack | uv 0.12.8, CPython 3.14.7, Transformers 5.16.1 | Observed in the tested RDNA image environment |
 | Actual inference stack | torch 2.11.0+rocm7.14.1, HIP 7.14.60850, vLLM `0.23.1.dev1+g9ddef7117.d20260901` | Runtime log differs from the image tag |
+| Open WebUI | `ghcr.io/open-webui/open-webui:v0.14.0` | Dedicated authenticated UI with its own 10 GiB RWO data claim |
+| Mistral chat | BF16, 24,576 tokens, one sequence, Mistral tool parser | Six live history checks and both stages of the simulated tool exchange passed |
 
 ### Runtime details
 
@@ -927,7 +890,7 @@ The OpenShift AI hardware profile and the GPU device plugin both worked. The run
 | Red Hat Fast-2 | Uncached with `Never`, so compatibility remains untested |
 | AMD RDNA image | `gfx1201` present, matrix tests passed, Mistral NeMo 12B served through vLLM |
 
-The OpenShift AI ROCm config annotation reported `0.11.0+rhai5`. Actual process logs gave different values. Record runtime output and immutable image IDs when assessing future upgrades. The two tested Red Hat builds lack the required targets. A host driver swap cannot add missing kernels to those PyTorch builds.
+The OpenShift AI ROCm config annotation reported `0.11.0+rhai5`. Actual process logs gave different values. Record runtime output and immutable image IDs for each installation. The two tested Red Hat builds lack the required targets. A host driver swap cannot add missing kernels to those PyTorch builds.
 
 ### Non-root Python workaround
 
@@ -954,10 +917,9 @@ The staging pod checked the following hashes against the Hub metadata for revisi
 
 ## References
 
-- [Open WebUI v0.14.0 upgrade notes](https://github.com/open-webui/open-webui/releases/tag/v0.14.0), [updating](https://docs.openwebui.com/getting-started/updating/) and [native tool settings](https://docs.openwebui.com/features/extensibility/plugin/tools/)
+- [DDGS backend selection](https://docs.openwebui.com/features/chat-conversations/web-search/providers/ddgs/) and [Web Search in new chats](https://docs.openwebui.com/features/web-search/)
+- [Open WebUI v0.14.0](https://github.com/open-webui/open-webui/releases/tag/v0.14.0) and [native tool settings](https://docs.openwebui.com/features/extensibility/plugin/tools/)
 - [vLLM 0.23 Mistral parser](https://docs.vllm.ai/en/v0.23.0/api/vllm/tool_parsers/mistral_tool_parser/) and [pinned NeMo chat template](https://huggingface.co/mistralai/Mistral-Nemo-Instruct-2407/blob/04d8a90549d23fc6bd7f642064003592df51e9b3/tokenizer_config.json)
-- [Kubernetes CSI volume snapshots](https://kubernetes.io/docs/concepts/storage/volume-snapshots/)
-
 - [Open WebUI administrator provisioning and environment variables](https://docs.openwebui.com/reference/env-configuration/) and [authentication guidance](https://docs.openwebui.com/getting-started/advanced-topics/hardening/)
 - [Open WebUI connection to vLLM](https://docs.openwebui.com/getting-started/quick-start/connect-a-provider/starting-with-vllm/)
 - [Kubernetes Services](https://kubernetes.io/docs/concepts/services-networking/service/), [network policies](https://kubernetes.io/docs/concepts/services-networking/network-policies/) and [Secrets](https://kubernetes.io/docs/concepts/configuration/secret/)
