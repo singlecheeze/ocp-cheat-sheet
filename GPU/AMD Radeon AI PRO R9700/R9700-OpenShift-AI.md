@@ -6,6 +6,8 @@ Deploy [Mistral NeMo Instruct 2407](https://huggingface.co/mistralai/Mistral-Nem
 
 **Choose your deployment in step 8.** Use `deploy --open-webui` for an authenticated Open WebUI 0.14.0 instance in the model project. The launcher configures the Mistral parser, multi-turn chat template and **Web Search through DDGS with Yahoo**. See [step 10.4](#104-verify-yahoo-web-search) to check the provider and enable search in new chats. Plain `deploy` starts the model alone. Both options default to **24,576 tokens** per sequence, including input and output.
 
+**One command for first install and redeployment.** Run `python3 mistral-nemo.py deploy --open-webui` after the prerequisites are ready and while the InferenceService is absent. The launcher downloads to a new claim once and removes the successful staging pod. A retained, bound model claim takes the direct path to the predictor. Add `--reuse-weights` when you want the launcher to stop if that claim is missing.
+
 Already have the model PVC? Use [Rebuild Mistral and Open WebUI using the existing weights](#rebuild-mistral-and-open-webui-using-the-existing-weights) to repeat the application install without a model download.
 
 ### Verified in the lab
@@ -19,7 +21,7 @@ Already have the model PVC? Use [Rebuild Mistral and Open WebUI using the existi
 | Native tool calling | The model requested `lookup_code` for Paris and returned `LYNX817` after receiving a simulated result. |
 | Direct search from the WebUI pod | DDGS 9.14.4 with the Yahoo backend returned three absolute HTTPS links, including AMD’s R9700 product page. Step 10.4 checks the full chat path separately. |
 
-The results describe the working lab configuration. The lab assembled it in stages. A complete rebuild on a second empty cluster and the final browser interaction are separate checks. Follow [step 10](#10-verify-the-dedicated-open-webui) to repeat the API tests and confirm chat in your browser.
+The results describe the working lab configuration. The temporary-pod removal and direct reuse changes were tested locally with simulated cluster responses. Repeat steps 8–10 for live validation. The lab assembled it in stages. A complete rebuild on a second empty cluster and the final browser interaction are separate checks. Follow [step 10](#10-verify-the-dedicated-open-webui) to repeat the API tests and confirm chat in your browser.
 
 ## Installation sequence
 
@@ -34,18 +36,18 @@ Follow the numbered steps in order. Check each result before moving on. **Do not
 | [5](#5-register-the-r9700) | Apply the AMD DeviceConfig | The host advertises one allocatable AMD GPU |
 | [6](#6-install-openshift-ai) | Install cert-manager, OpenShift AI, KServe and the hardware profile | Dashboard and KServe are ready |
 | [7](#7-validate-rocm-and-cache-the-image) | Validate the GPU and cache the RDNA image | GPU tests pass and the runtime is present |
-| [8](#8-deploy-mistral-nemo) | Deploy Mistral NeMo | Five shards verify and the predictor becomes ready |
+| [8](#8-deploy-mistral-nemo) | Deploy Mistral NeMo | The predictor checks the files on the PVC and becomes ready |
 | [9](#9-verify-inference) | Verify inference | A chat request returns text and a model ID |
 | [10](#10-verify-the-dedicated-open-webui) | Optional · Verify the dedicated Open WebUI | Role and tool checks pass, chat history persists and a Yahoo search returns usable links |
 
-After installation, use [troubleshooting](#troubleshooting), [operations](#operations) and the [validated configuration](#validated-configuration) as needed.
+After installation, use [troubleshooting](#troubleshooting), [operations](#operations), [optional GPU power monitoring](#optional-power-monitoring-during-inference) and the [validated configuration](#validated-configuration) as needed.
 
 ## 1. Prepare the cluster
 
 ### Requirements
 
 - A connected x86-64 OpenShift cluster with administrator access, available Red Hat and certified operator catalogs, and the subscriptions needed for OpenShift AI and your storage provider.
-- One schedulable node with a 32 GiB Radeon AI PRO R9700. The predictor requests 4 CPUs and 32 GiB of host RAM, with limits of 8 CPUs and 48 GiB. Reserve additional capacity for the platform, storage and other workloads. The separate staging pod requests 1 CPU and 4 GiB and has limits of 3 CPUs and 12 GiB.
+- One schedulable node with a 32 GiB Radeon AI PRO R9700. The predictor requests 4 CPUs and 32 GiB of host RAM, with limits of 8 CPUs and 48 GiB. Reserve additional capacity for the platform, storage and other workloads. The temporary staging pod requests 1 CPU and 4 GiB and has limits of 3 CPUs and 12 GiB.
 - DNS and trusted HTTPS from the cluster to operator and container registries, Docker Hub, Hugging Face and its download redirects, and the Python distribution hosts used by `uv`. Its fallback uses PyPI. New pods can need network access for Python even after the model is on disk.
 - For `--open-webui` only, provide a working OpenShift ingress controller, an application DNS wildcard, access to `ghcr.io` and 10 GiB of additional RWO storage. Allow 500 millicores and 1 GiB of RAM for the WebUI request, with limits of 2 CPUs and 4 GiB. Pick a cluster whose application Routes are accessible only to the intended audience. The flag creates a browser-facing HTTPS Route.
 - Web Search requires DNS and outbound HTTPS from the WebUI pod to Yahoo. Page retrieval also requires access to the destination site. Search terms leave the cluster, so use public test queries and keep sensitive data out of them. No provider key or separate search service is required.
@@ -64,6 +66,8 @@ oc whoami
 oc whoami --show-server
 oc get nodes -o wide
 ```
+
+To check this launcher's storage behavior locally, optionally run `python3 tests/test-weight-lifecycle.py -v`. It uses a simulated OpenShift API and tiny synthetic files. It makes no network requests or cluster changes. For a checksum check against the actual CephFS files, use [step 8.4](#84-verify-or-repair-the-model-files).
 
 Replace the first two example values with the **expected** API URL and the node carrying the R9700. Keep the model name unchanged. The test wrapper checks `R9700_SERVER` and the deployment script checks `--server`. Neither changes your login context.
 
@@ -86,7 +90,7 @@ oc get subscriptions.operators.coreos.com -A
 
 ## 2. Provision model storage
 
-The launcher creates a **40 GiB ReadWriteMany filesystem PVC** named `mistral-nemo-weights` in step 8. Prepare its storage class now. The lab used OpenShift Data Foundation (ODF) CephFS. If you already have a suitable dynamic filesystem, skip directly to the storage class check.
+On first install, the launcher creates a **40 GiB ReadWriteMany filesystem PVC** named `mistral-nemo-weights` in step 8. Prepare its storage class now. The lab used OpenShift Data Foundation (ODF) CephFS. If you already have a suitable dynamic filesystem, skip directly to the storage class check.
 
 ### Set up ODF on bare metal
 
@@ -352,7 +356,7 @@ Both `deploy` and `serve` default to **24,576 total tokens**. No context flag is
 
 With `--open-webui`, the launcher also starts vLLM with `--enable-auto-tool-choice --tool-call-parser mistral` and generates the compatible chat template under `/demo`. No separate activation command or edits to the model PVC are needed.
 
-Keep the Bash variables from steps 1 and 2. Check the expected cluster and storage class, then start one deployment. Allow the command to finish. The launcher creates the dedicated project, so leave that project name unused on the first run.
+Keep the Bash variables from steps 1 and 2. Check the expected cluster and storage class, then start one deployment. Allow the command to finish. Let the launcher create the project on first install. For a manually recreated project, see [step 8.4](#84-verify-or-repair-the-model-files) before proceeding.
 
 ```bash
 oc whoami --show-server
@@ -376,29 +380,93 @@ python3 mistral-nemo.py deploy --server "$R9700_SERVER" --storage-class "$MODEL_
 The script handles the following steps in order.
 
 1. **Project and permissions.** It creates `mistral-nemo-instruct-2407`, reads the namespace UID and supplemental group ranges, and sets `runAsUser` and `fsGroup` on both pods. If the group range is missing, it uses the start of the UID range. The lab assigned `1001200000` for both on the first deployment and `1001210000` for both when the project was recreated. Allow OpenShift to assign your own values. This group setting made the CephFS mount writable without running as root.
-2. **Admission and storage.** It submits a server dry run of the InferenceService, then creates the 40 GiB RWX claim. The dry run checks admission. The real service is created after the weights pass verification.
-3. **Download.** The CPU-only `mistral-nemo-stage` pod runs on a node advertising AMD capacity to use the cached image. It tests write access under `/weights`, prepares a Python 3.14 environment, verifies the chat template and downloads five sharded safetensors files. It skips the duplicate consolidated weights, avoiding about 24.5 GB of extra transfers.
-4. **Integrity.** It checks the index, file sizes and SHA-256 hashes against the pinned revision, then records a marker on the PVC. Leave the completed staging pod in place. Its annotations identify the revision and PVC used by `serve`.
-5. **Inference.** KServe mounts the model read-only. The predictor checks for an R9700 with `gfx1201` and verifies a BF16 matrix multiplication before launching vLLM. It requests one AMD GPU and has no hostname constraint. The launcher waits up to 25 minutes for Ready and sends a chat request.
+2. **Admission and storage.** The launcher checks the InferenceService with a server dry run. On first use it creates `mistral-nemo-weights`, a 40 GiB RWX claim. With an existing launcher-owned, bound claim and no unfinished download, it goes straight to the predictor. It checks the claim UID before serving. A new project with the same name cannot restore a deleted claim.
+3. **First download.** The temporary CPU-only `mistral-nemo-stage` pod uses the cached RDNA image on a GPU node. It tests write access, prepares Python 3.14, checks the chat template and downloads the five indexed shards. It skips the duplicate consolidated weights.
+4. **Integrity and removal.** The downloader checks file sizes and SHA-256 against the pinned Hub revision, then atomically publishes `/weights/04d8a90549d23fc6bd7f642064003592df51e9b3/.verified` containing the revision. The launcher prints the final logs, confirms success and removes the matching pod. Failed pods remain available for diagnosis. Keep the terminal open for automatic removal.
+5. **Inference.** KServe mounts the claim read-only. Before preparing Python or starting vLLM, the predictor checks the marker, metadata, index, expected five filenames and readable nonempty shards. It also checks aggregate size against the index when supplied. It then checks the R9700, runs the matrix test and starts vLLM. The launcher waits up to 25 minutes for Ready and sends a chat request. This startup check does not hash all 22.813 GiB. Use `verify` in [step 8.4](#84-verify-or-repair-the-model-files) for a complete shard checksum pass.
 6. **Optional WebUI.** With `--open-webui`, the launcher checks the additional storage class before staging and creates a stable model API key before serving. Once chat works, it starts WebUI with a separate data volume and administrator credentials. It verifies the presence of an admin account, login enforcement, closed registration and a working authenticated model request from the WebUI pod before creating the browser Service and HTTPS Route. This stage can pull the WebUI image independently of the model’s image policy. The WebUI Deployment sets the [Yahoo defaults](#104-verify-yahoo-web-search). Startup checks use the local model and do not send a public search query.
 
 ### 8.3 Follow progress
 
-In a second terminal, sign in to the same cluster and use the extracted directory. These checks can be repeated while the deployment runs.
+In a second terminal, sign in to the same cluster and use the extracted directory. These checks can be repeated while the deployment runs. Set `R9700_SERVER` as in step 1.
 
 ```bash
 NS=mistral-nemo-instruct-2407
 oc get pod,pvc,inferenceservices.serving.kserve.io -n "$NS" -o wide
-oc logs -f -n "$NS" mistral-nemo-stage -c download
+python3 mistral-nemo.py status --server "$R9700_SERVER"
 ```
 
-`ContainerCreating` can appear before logs are available. Retry once the container starts. The last line of a successful staging run is
+If you want to follow a new download while the temporary pod is running, use `oc logs -f -n "$NS" mistral-nemo-stage -c download`. Logs can be unavailable during `ContainerCreating` and disappear after deletion. The launcher's first-download output should include a line like this.
 
 ```text
 PASS 5 verified shards, 22.813 GiB 04d8a90549d23fc6bd7f642064003592df51e9b3
 ```
 
-**Check** for a Bound PVC, a Completed staging pod and creation of the actual InferenceService. A tokenizer warning appeared during the validated run. See [tokenizer warning](#tokenizer-warning) for the optional comparison. If deployment stalls, inspect the current resources before submitting anything again.
+For a redeployment with a bound claim, expect `Reusing mistral-nemo-weights`. No staging pod is needed. In either case the new predictor should log `PASS. PVC marker, metadata, index and five readable shards checked` before vLLM starts.
+
+```bash
+oc -n "$NS" get pvc mistral-nemo-weights
+oc -n "$NS" get pods -o wide
+oc -n "$NS" logs -l "serving.kserve.io/inferenceservice=$NS" \
+  -c kserve-container --tail=-1 | grep -E 'PVC marker|Model PVC validation|R9700 matrix'
+```
+
+**Check** for a Bound claim and a Ready InferenceService. In steady state the application has a predictor pod and, if selected, an Open WebUI pod. A missing `mistral-nemo-stage` is expected. A tokenizer warning appeared during the lab run. See [tokenizer warning](#tokenizer-warning) for the optional comparison.
+
+### 8.4 Verify or repair the model files
+
+Skip this section for a healthy install. The marker on the model volume survives pod removal. The launcher accepts markers from the earlier release. A leftover successful staging pod is removed on the next deploy, serve, verify or cleanup after the launcher checks ownership, revision and PVC identity. No manual pod deletion is needed.
+
+| Command | Storage behavior |
+|---|---|
+| `deploy --open-webui` | Create and populate a missing claim. Reuse a bound claim. Reconnect to a matching active download or retry a failed download. |
+| `deploy --open-webui --reuse-weights` | Require a bound model PVC. Never provision or download weights. |
+| `serve --open-webui` | Start serving from the existing bound claim without staging. |
+| `verify` | Check the existing marker, index and all five [SHA-256 digests](#verified-model-files) in a temporary read-only CPU pod. `stage --reuse-weights` is an alias. |
+| `stage` | Explicitly prepare or repair the PVC with serving stopped. Refresh metadata from the Hub, hash local shards and fetch only missing or invalid shards. |
+
+**Full local check.** You can run this with Mistral online. It reads approximately 22.8 GiB from CephFS and needs the cached image. The verifier does not write to the PVC, fetch weights or restart the predictor. Like a downloader, it is removed after success. Allow this check to finish before running another lifecycle command.
+
+```bash
+python3 mistral-nemo.py verify --server "$R9700_SERVER"
+```
+
+**Missing marker or damaged files.** A bound PVC alone cannot prove that the files are valid. If the startup check fails, vLLM stays down. Inspect the predictor or failed staging logs. Check that the correct storage is mounted and readable before repairing. For example, a previously interrupted install can leave an empty bound claim. If the only issue is a transient mount or permission error, correct it first. To repair local model files, stop the service, wait for its pods to disappear, then run these commands in order. Stop on any error. This procedure can contact Hugging Face. It preserves WebUI data.
+
+```bash
+python3 mistral-nemo.py stop --server "$R9700_SERVER"
+oc -n "$NS" get pods -l "serving.kserve.io/inferenceservice=$NS"
+```
+
+Proceed when no predictor remains.
+
+```bash
+python3 mistral-nemo.py stage --server "$R9700_SERVER" &&
+  python3 mistral-nemo.py deploy --open-webui --reuse-weights --server "$R9700_SERVER"
+```
+
+For model-only installations omit `--open-webui`. If you want to forbid any model download, use `verify` and investigate the PVC or restore a backup instead of running `stage`.
+
+**Manually recreated namespace.** Inspect the target first. Deleting the project removes its namespaced claims. The underlying volume may have been reclaimed. If the old PV is `Released` with `Retain`, investigate recovery before provisioning new storage.
+
+```bash
+oc whoami --show-server
+oc get namespace "$NS" --show-labels
+oc -n "$NS" get pvc,pods
+oc get pv -o json | jq -r --arg ns "$NS" '.items[] |
+  select(.spec.claimRef.namespace==$ns) |
+  [.metadata.name,.spec.claimRef.name,.status.phase,.spec.persistentVolumeReclaimPolicy] | @tsv'
+```
+
+Only if you created this empty project exclusively for this deployment and confirmed that no model storage needs recovery, add the launcher metadata. Do not relabel someone else's project or override a conflicting `app` label.
+
+```bash
+oc label namespace "$NS" app=r9700-mistral-nemo \
+  opendatahub.io/dashboard=true modelmesh-enabled=false
+oc annotate namespace "$NS" openshift.io/display-name="Mistral NeMo Instruct 2407"
+```
+
+Then repeat [step 8.2](#82-start-the-deployment). If the claim was deleted and no recoverable copy exists, a fresh deployment will download the weights again. For future tests use [cleanup](#rebuild-mistral-and-open-webui-using-the-existing-weights) and keep the namespace.
 
 ## 9. Verify inference
 
@@ -563,7 +631,9 @@ oc get events -n "$NS" --sort-by=.metadata.creationTimestamp | tail -25
 | PVC remains Pending | Check `oc describe pvc mistral-nemo-weights -n "$NS"`, the class, quota, RWX capability and storage health |
 | `Permission denied` at `/weights` | Check the [CephFS group configuration](#cephfs-group-configuration) |
 | Hub transfer or shard verification fails | Check DNS, TLS, storage and Hub rate limits. After correcting the cause, retry step 8.2 if the service does not exist. The launcher reuses valid local files and verifies them again |
-| Interrupted terminal session | Inspect status. If only staging exists, retry step 8.2 to reconnect. If the service already exists, follow its logs and use `ask` when ready |
+| Interrupted terminal session | Inspect status. Retry step 8.2 to reconnect to an active download. Retry `verify` for a verifier. If the service already exists, follow its logs and use `ask` when ready |
+| Missing or mismatched `.verified`, index error or failed checksum | See [step 8.4](#84-verify-or-repair-the-model-files). A failed verifier blocks serving until a successful retry or repair |
+| Project lacks `app=r9700-mistral-nemo` | Check project ownership and original PV status in [step 8.4](#84-verify-or-repair-the-model-files) |
 | Predictor remains Pending | Inspect scheduler events for insufficient CPU, RAM or GPU and check the warm-up pod has terminated. Allocatable capacity does not subtract resources held by other pods |
 | GPU memory error | Check the card, usable VRAM, BF16, one sequence and 0.92 memory budget. If the weights load but the KV cache cannot fit 24,576 tokens, inspect the startup log. Use a smaller explicit `--context` when starting the predictor with the retained weights |
 
@@ -741,9 +811,77 @@ python3 mistral-nemo-bench.py --long-prompt 24000 --tokens 128 --repeats 3 --ser
 
 Confirm the LONG result actually reports around 24,000 input tokens. The default benchmark caps its synthetic long prompt at 8,192 unless overridden. Synthetic padding tests request length and speed. Check representative documents separately for retrieval quality.
 
+### Optional power monitoring during inference
+
+Use this after [step 9](#9-verify-inference) to see how the R9700’s power changes with Mistral loaded, during prompt processing and while generating tokens. Skip this section for normal deployment. The monitor uses one temporary node debug pod and requires permission to run `oc debug node`. It reads the host’s GPU sensors without changing power policy, enabling the metrics exporter, reading ECC counters or reserving another GPU. The predictor stays online.
+
+**Terminal 1 — Monitor the R9700.** From the extracted directory, use the API URL from step 1. The examples below use the lab cluster.
+
+```bash
+export R9700_SERVER='https://api.ocp4.localdomain:6443'
+bash tests/r9700-power.sh | tee r9700-power.log
+```
+
+The monitor locates the single Ready Mistral predictor requesting one AMD GPU, then selects the device with PCI ID `1002:7551` bound to `amdgpu` on its node. Check the printed node and PCI address against [step 3](#3-check-the-host-driver). In the lab these were `ocp115.localdomain` and `0000:43:00.0`. It does not assume a DRM card number. Restart the monitor if the predictor moves.
+
+Samples appear about once per second. Press **Ctrl+C** to stop. For a single reading use `bash tests/r9700-power.sh --samples 1`. If several cards match, specify the address assigned to the predictor. The following example records 60 samples from the lab card.
+
+```bash
+bash tests/r9700-power.sh --bdf 0000:43:00.0 --samples 60
+```
+
+| Column | Meaning |
+|---|---|
+| `UTC` and `STATE` | Sample time and PCI runtime state. The script skips GPU sensor reads while suspended or transitioning. |
+| `SOURCE` and `POWER_W` | The driver’s `power1_average` reading, falling back to `power1_input` for instantaneous power. The script divides microwatts by 1,000,000. |
+| `CAP_W` | Configured power limit in watts. Compare this with the measured power in `POWER_W`. |
+| `GPU_PCT` and `TEMP_C` | GPU activity percentage and the driver’s `temp1_input` temperature in °C. |
+
+`N/A` indicates an unavailable reading. Exclude it from averages. These are GPU sensor readings for the device, shared by any clients using it. Use the BMC for whole-server measurements. One-second sampling can miss short peaks.
+
+**Terminal 2 — Generate inference load.** Leave the model loaded with no requests for about 30 seconds to collect a baseline. In another terminal, use the same extracted directory and cluster. Run the inspection first and check that the active limit is at least 24,576 tokens.
+
+```bash
+export R9700_SERVER='https://api.ocp4.localdomain:6443'
+python3 mistral-nemo-bench.py --inspect
+```
+
+During a quiet period, run the following workload. It uses the predictor’s single sequence slot and can delay interactive chats. For a smaller context, reduce `--long-prompt` to leave space for the response and tokenizer overhead.
+
+```bash
+date -u
+python3 mistral-nemo-bench.py --long-prompt 24000 --tokens 512 --repeats 3
+date -u
+```
+
+Watch the warm-ups, short prompts and long prompts in order. Allow another 30 seconds at idle before stopping the monitor. For a quick interactive test, send a long prompt through Open WebUI instead of running the benchmark.
+
+| Phase | How to interpret the readings |
+|---|---|
+| Model loaded, no requests | Use the readings before and after the benchmark as the idle baseline for serving. |
+| Prefill | Compare the start of each long request with the benchmark’s time to first text. This interval includes processing the prompt. |
+| Decode | Observe sustained power as Mistral streams its response. Compare it with the reported decode tokens per second. |
+| Predictor stopped, GPU suspended | For this separate baseline use the [whole-server idle test](#why-automatic-power-management-stayed-enabled) in a maintenance window. Stop the live monitor first. |
+
+The earlier 22.5 W measurement was the difference in **whole-server idle power** between the awake and automatic power policies. It does not establish the R9700’s consumption during inference.
+
+**Alternative — AMD SMI.** For GPU and memory clocks, utilization and VRAM usage, stop the first monitor and use this command in terminal 1. Replace the node and PCI address with the values for the running predictor. This method can pull the ROCm development image if it is absent. On the compact cluster, prefer the host monitor during a busy period and review [image pull precautions](#71-prepare-for-large-image-pulls) before using an uncached image.
+
+```bash
+GPU_NODE='ocp115.localdomain'
+GPU_BDF='0000:43:00.0'
+oc debug "node/$GPU_NODE" \
+  --image=docker.io/rocm/dev-ubuntu-24.04:7.14.1-full \
+  -- /opt/rocm/bin/amd-smi monitor \
+    --gpu "$GPU_BDF" --power-usage --temperature \
+    --gfx --mem --vram-usage --watch 1
+```
+
+Press **Ctrl+C** to finish. The explicit metric list omits ECC polling because of the [suspended-counter issue](#gpu-health). If either monitor reports missing readings, check the device address and power state before interpreting the data.
+
 ### Rebuild Mistral and Open WebUI using the existing weights
 
-Use this procedure to repeat the application installation in the existing project. It preserves `mistral-nemo-weights`, the **40 GiB CephFS claim** with **22.813 GiB** of verified shards, and keeps the completed staging pod if present. It leaves the namespace, GPU configuration, operators and snapshots alone. A rebuild interrupts inference and WebUI access. Use a maintenance window and avoid concurrent edits.
+Use this procedure to repeat the application installation in the existing project. It preserves `mistral-nemo-weights`, the **40 GiB CephFS claim** with **22.813 GiB** of verified shards, and keeps the on-disk `.verified` marker. The launcher removes a matching completed staging pod left by an earlier installation. It leaves the namespace, GPU configuration, operators and snapshots alone. A rebuild interrupts inference and WebUI access. Use a maintenance window and avoid concurrent edits.
 
 | Goal | Command | WebUI accounts, chats, files and credentials |
 |---|---|---|
@@ -772,18 +910,16 @@ python3 mistral-nemo.py cleanup --reset-webui --server "$R9700_SERVER"
 
 Wait for `Cleanup complete`. When a predictor is Ready, the launcher checks the marker, index and five nonempty shards through that pod before deletion. It checks the model PVC UID and volume again after cleanup. If interrupted, inspect the remaining objects and rerun the preview with the same flags. Resolve any ownership, mount or storage errors before retrying. Never delete the project to clear an error.
 
-**3. Redeploy from the retained PVC.** Confirm the claim is still `Bound` and has the original UID and volume. Use `--reuse-weights` every time you want to prohibit a model download.
+**3. Redeploy from the retained PVC.** Confirm the claim is still `Bound` and has the original UID and volume. Normal deployment reuses the bound claim. Optionally append `--reuse-weights` to refuse any model download if storage is missing.
 
 ```bash
 oc -n "$NS" get pvc mistral-nemo-weights \
   -o custom-columns='NAME:.metadata.name,UID:.metadata.uid,PV:.spec.volumeName,STATE:.status.phase'
-python3 mistral-nemo.py deploy --open-webui --reuse-weights \
+python3 mistral-nemo.py deploy --open-webui \
   --server "$R9700_SERVER" --webui-storage-class "$WEBUI_SC"
 ```
 
-- A matching `Succeeded` staging pod lets the launcher skip downloading and rehashing. It checks the recorded revision and PVC UID. The predictor reads the marker on its read-only mount.
-- If OpenShift removed that pod, the launcher creates a CPU-only verifier using the cached ROCm image. It mounts the claim read-only, checks local metadata and hashes all five shards against the [recorded SHA-256 values](#verified-model-files). This reads about 22.8 GiB from CephFS. A failed check stops deployment without falling back to a Hub download.
-- A missing model claim, unexpected ownership or a mismatched staging record requires investigation. `--reuse-weights` never provisions replacement model storage. Keep the RDNA image cached as in [step 7.3](#73-cache-the-rdna-vllm-image). The Python bootstrap and WebUI image may still need network access.
+The predictor checks the retained files on its read-only mount. No completed staging record is required. If checks fail, use [step 8.4](#84-verify-or-repair-the-model-files). Keep the RDNA image cached as in [step 7.3](#73-cache-the-rdna-vllm-image). The Python bootstrap and WebUI image may still need network access.
 
 **4. Verify the rebuild.** Confirm both claims are `Bound`. After a reset the WebUI PVC should have a new UID. The model PVC should have the original UID. Run the conversation and tool tests.
 
@@ -799,14 +935,14 @@ Expect six accepted histories, a structured call for Paris and the simulated res
 
 A new `serve` defaults to 24,576 tokens. If you chose another limit, pass the same `--context` value when restarting.
 
-To free the GPU, remove the labeled Mistral InferenceService and retain the claim and stage record. If deployed, WebUI stays online with its Route, accounts, chats, Secrets and data PVC. Model requests fail until you resume serving.
+To free the GPU, remove the labeled Mistral InferenceService and retain the claim and its `.verified` marker. If deployed, WebUI stays online with its Route, accounts, chats, Secrets and data PVC. Model requests fail until you resume serving.
 
 ```bash
 python3 mistral-nemo.py stop --server "$R9700_SERVER"
 oc get pods -n "$NS"
 ```
 
-When you want to resume, confirm the previous predictor has terminated. If the completed staging pod has been garbage collected, run `python3 mistral-nemo.py stage --reuse-weights --server "$R9700_SERVER"` first to reverify the retained files. Confirm the image is still cached on the GPU node.
+Before resuming, confirm that the previous predictor has terminated and that the RDNA image is cached. No staging or full checksum pass is needed for an ordinary restart.
 
 Choose the resume command matching your installation. **With the dedicated UI**, keep `--open-webui` so the predictor reuses the existing API key and the launcher checks the connection. The launcher reuses the WebUI claim and its storage class.
 
@@ -851,7 +987,7 @@ Return to [step 4](#4-install-the-gpu-operators) once the cluster is healthy.
 
 ### Why automatic power management stayed enabled
 
-The BMC measured **whole-server** idle power over three windows of 20 samples each after settling. Auto was 200 W, awake 222.5 W and auto again 200 W. The observed cost of keeping the card awake was roughly 22.5 W, about 197 kWh/year per continuously idle host or 591 kWh/year for three identical hosts. The readings moved in 25 W steps. This estimate is specific to that test and does not predict serving power.
+For a running model, use [optional power monitoring during inference](#optional-power-monitoring-during-inference). The BMC measured **whole-server** idle power over three windows of 20 samples each after settling. Auto was 200 W, awake 222.5 W and auto again 200 W. The observed cost of keeping the card awake was roughly 22.5 W, about 197 kWh/year per continuously idle host or 591 kWh/year for three identical hosts. The readings moved in 25 W steps. This estimate is specific to that test and does not predict serving power.
 
 The optional `tests/r9700-idle.sh` is hardcoded to the lab node and PCI address. With all GPU workloads stopped, confirm both and the BMC owner, then use `bash tests/r9700-idle.sh --bmc BMC_ADDRESS USERNAME` with local `ipmitool`. It prompts for the password and temporarily changes the PCI runtime policy. Verify `auto` after the test. No permanent keep-awake rule was used.
 
@@ -905,7 +1041,7 @@ The included scripts reproduce the following sequence inside the container.
 
 ### Verified model files
 
-The staging pod checked the following hashes against the Hub metadata for revision `04d8a90549d23fc6bd7f642064003592df51e9b3`. The total represents file size on disk. Runtime VRAM also includes the KV cache and execution buffers.
+During the original installation, the staging pod checked the following hashes against the Hub metadata for revision `04d8a90549d23fc6bd7f642064003592df51e9b3`. The total represents file size on disk. Runtime VRAM also includes the KV cache and execution buffers.
 
 | Shard | SHA-256 observed on 12 December 2026 |
 |---|---|
@@ -916,6 +1052,8 @@ The staging pod checked the following hashes against the Hub metadata for revisi
 | 5 of 5 | `f41f0dd6989345ad1f29d6ab341cbf965bec0954bd90884913ff4cb1b8cc8402` |
 
 ## References
+
+- [Linux amdgpu temperature and power sensors](https://docs.kernel.org/gpu/amdgpu/thermal.html) and [AMD SMI monitor options for ROCm 7.14.1](https://rocm.docs.amd.com/projects/amdsmi/en/docs-7.14.1/how-to/amdsmi-cli-tool.html#amd-smi-monitor)
 
 - [DDGS backend selection](https://docs.openwebui.com/features/chat-conversations/web-search/providers/ddgs/) and [Web Search in new chats](https://docs.openwebui.com/features/web-search/)
 - [Open WebUI v0.14.0](https://github.com/open-webui/open-webui/releases/tag/v0.14.0) and [native tool settings](https://docs.openwebui.com/features/extensibility/plugin/tools/)
